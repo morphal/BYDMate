@@ -847,14 +847,21 @@ class TrackingService : Service(), LocationListener {
             }
             // TTS guard: symmetric check in its own runCatching so ASR path is unaffected.
             runCatching {
-                if (ttsLoadGuard.isTripped()) {
-                    Log.w(TAG, "TTS load guard tripped: deleting corrupt TTS model")
-                    val voicePrefs = getSharedPreferences("voice", Context.MODE_PRIVATE)
-                    val voiceId = voicePrefs.getString("tts_voice", com.bydmate.app.voice.TtsModelManager.DEFAULT_VOICE_ID)
-                        ?: com.bydmate.app.voice.TtsModelManager.DEFAULT_VOICE_ID
-                    val modelDirId = com.bydmate.app.voice.TtsVoiceCatalog.byId(voiceId).modelDirId
-                    ttsModelManager.delete(modelDirId)
-                    ttsLoadGuard.reset()
+                val voicePrefs = getSharedPreferences("voice", Context.MODE_PRIVATE)
+                val voiceId = voicePrefs.getString("tts_voice", com.bydmate.app.voice.TtsModelManager.DEFAULT_VOICE_ID)
+                    ?: com.bydmate.app.voice.TtsModelManager.DEFAULT_VOICE_ID
+                val voice = com.bydmate.app.voice.TtsVoiceCatalog.byId(voiceId)
+                val outcome = com.bydmate.app.voice.AsrGuardRecovery.tts(
+                    ttsLoadGuard, ttsModelManager, voice,
+                    getSharedPreferences(com.bydmate.app.voice.AsrGuardRecovery.TTS_PREFS_NAME, Context.MODE_PRIVATE),
+                ).run()
+                if (outcome != com.bydmate.app.voice.AsrGuardRecovery.Outcome.NOT_TRIPPED) {
+                    Log.w(TAG, "TTS load guard tripped: $outcome (voice=$voiceId)")
+                    Trace.event(TraceArea.VOICE, "tts-guard", "outcome" to outcome.name.lowercase())
+                }
+                val keptMark = ttsModelManager.unverifiedKeptBefore(voice.modelDirId)
+                if (!com.bydmate.app.voice.AsrGuardRecovery.warmUpAtStart(outcome, keptMark)) {
+                    Log.i(TAG, "TTS pre-warm skipped: outcome=$outcome kept_mark=$keptMark, loads on the first use")
                 } else if (voiceGate.isEnabled() && voiceGate.ttsEnabled()) {
                     // Same pre-warm reasoning as the recognizer above: creating the synthesis
                     // engine now, off the main thread, keeps the first reply from waiting on the
@@ -2055,6 +2062,11 @@ class TrackingService : Service(), LocationListener {
         override fun onReceive(context: Context?, intent: Intent?) {
             serviceScope.launch { ensureStarServiceRunning("wake:${intent?.action}") }
             serviceScope.launch { notificationListenerGrant.ensure("wake:${intent?.action}") }
+            serviceScope.launch(Dispatchers.IO) {
+                com.bydmate.app.voice.restoreVoiceAfterIdle(
+                    continuousAsr, ttsEngine, voiceGate.isEnabled(), voiceGate.ttsEnabled(),
+                )
+            }
             // Trigger 4: the wireless-debugging dialog can only be confirmed on an awake screen,
             // so a wake is the cheapest moment to re-check whether it was. The manager gates itself.
             val trigger = if (intent?.action == Intent.ACTION_USER_PRESENT) "user_present" else "screen_on"

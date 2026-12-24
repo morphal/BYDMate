@@ -17,6 +17,7 @@ class AsrGuardRecovery(
     private val guard: AsrLoadGuard,
     private val files: Files,
     private val journal: SharedPreferences,
+    private val deleteIntactOnRepeat: Boolean = false,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     constructor(guard: AsrLoadGuard, manager: GigaAmModelManager, journal: SharedPreferences) :
@@ -41,7 +42,14 @@ class AsrGuardRecovery(
         override suspend fun delete() = manager.deleteVad()
     }
 
-    /** The part of [GigaAmModelManager] this needs; an interface so the decision is unit-tested. */
+    private class TtsFiles(private val manager: TtsModelManager, private val voice: TtsVoice) : Files {
+        override suspend fun verifyIntegrity() = manager.verifyIntegrity(voice)
+        override fun unverifiedKeptBefore() = manager.unverifiedKeptBefore(voice.modelDirId)
+        override suspend fun markUnverifiedKept() = manager.markUnverifiedKept(voice.modelDirId)
+        override suspend fun delete() = manager.delete(voice.modelDirId)
+    }
+
+    /** The part of a model manager this needs; an interface so the decision is unit-tested. */
     interface Files {
         suspend fun verifyIntegrity(): Integrity
         fun unverifiedKeptBefore(): Boolean
@@ -55,7 +63,8 @@ class AsrGuardRecovery(
         KEPT_INTACT,
         /** No hash to compare with yet: kept once, so a good model is not thrown away on a guess. */
         KEPT_UNVERIFIED,
-        /** A file differs from its hash, is missing, or stayed unverifiable after a second trip. */
+        /** A file differs from its hash, is missing, or stayed unverifiable after a second trip; for
+         *  the offline voice also intact files on a second trip without a successful load. */
         DELETED,
     }
 
@@ -63,7 +72,7 @@ class AsrGuardRecovery(
         if (!guard.isTripped()) return Outcome.NOT_TRIPPED
         val counts = guard.inheritedCounts()
         val integrity = runCatching { files.verifyIntegrity() }.getOrDefault(Integrity.UNVERIFIED)
-        val outcome = decide(integrity, files.unverifiedKeptBefore())
+        val outcome = decide(integrity, files.unverifiedKeptBefore(), deleteIntactOnRepeat)
         when (outcome) {
             Outcome.DELETED -> files.delete()
             Outcome.KEPT_UNVERIFIED, Outcome.KEPT_INTACT -> files.markUnverifiedKept()
@@ -79,13 +88,15 @@ class AsrGuardRecovery(
         journal.edit()
             .putLong(KEY_LAST_AT, now())
             .putString(KEY_LAST, "${outcome.name.lowercase()} integrity=${integrity.name.lowercase()} " +
-                "recognizer=${counts[AsrLoadGuard.ARTIFACT_RECOGNIZER] ?: 0} vad=${counts[AsrLoadGuard.ARTIFACT_VAD] ?: 0}")
+                "recognizer=${counts[AsrLoadGuard.ARTIFACT_RECOGNIZER] ?: 0} vad=${counts[AsrLoadGuard.ARTIFACT_VAD] ?: 0}" +
+                (counts[AsrLoadGuard.ARTIFACT_TTS]?.takeIf { it > 0 }?.let { " tts=$it" } ?: ""))
             .putInt(KEY_COUNT_PREFIX + outcome.name, journal.getInt(KEY_COUNT_PREFIX + outcome.name, 0) + 1)
             .commit()
     }
 
     companion object {
         const val PREFS_NAME = "asr_guard_recovery"
+        const val TTS_PREFS_NAME = "tts_guard_recovery"
         const val KEY_LAST_AT = "last_at"
         const val KEY_LAST = "last"
         const val KEY_COUNT_PREFIX = "count_"
@@ -97,10 +108,26 @@ class AsrGuardRecovery(
             journal: SharedPreferences,
         ): AsrGuardRecovery = AsrGuardRecovery(guard, VadOnlyFiles(manager), journal)
 
-        fun decide(integrity: Integrity, unverifiedKeptBefore: Boolean): Outcome = when (integrity) {
-            Integrity.INTACT -> Outcome.KEPT_INTACT
+        /** Recovery for the offline voice, with its own guard and journal. Good files are kept once:
+         *  a second trip without one successful load in between means this car cannot run the voice,
+         *  and every voice press would crash the app again. */
+        fun tts(
+            guard: AsrLoadGuard,
+            manager: TtsModelManager,
+            voice: TtsVoice,
+            journal: SharedPreferences,
+        ): AsrGuardRecovery =
+            AsrGuardRecovery(guard, TtsFiles(manager, voice), journal, deleteIntactOnRepeat = true)
+
+        fun decide(
+            integrity: Integrity,
+            keptBefore: Boolean,
+            deleteIntactOnRepeat: Boolean = false,
+        ): Outcome = when (integrity) {
+            Integrity.INTACT ->
+                if (keptBefore && deleteIntactOnRepeat) Outcome.DELETED else Outcome.KEPT_INTACT
             Integrity.CORRUPT -> Outcome.DELETED
-            Integrity.UNVERIFIED -> if (unverifiedKeptBefore) Outcome.DELETED else Outcome.KEPT_UNVERIFIED
+            Integrity.UNVERIFIED -> if (keptBefore) Outcome.DELETED else Outcome.KEPT_UNVERIFIED
         }
 
         /**

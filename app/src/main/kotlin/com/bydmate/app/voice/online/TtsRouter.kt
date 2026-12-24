@@ -178,6 +178,11 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
     override fun releaseIfIdle(idleMs: Long) = delegate.releaseIfIdle(idleMs)
 
+    /** An online voice does not need the local engine back; a failed reply loads it on its own. */
+    override fun restoreAfterIdle() {
+        if (onlineBackend() == null) delegate.restoreAfterIdle()
+    }
+
     override fun audible(): Boolean = delegate.audible()
 
     override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean = delegate.playPcm(samples, sampleRate)

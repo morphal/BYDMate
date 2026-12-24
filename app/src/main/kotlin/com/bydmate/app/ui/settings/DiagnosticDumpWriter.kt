@@ -537,6 +537,8 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                         "hashes: ${activeManager.manifestState()}")
                     appendLine(com.bydmate.app.voice.AsrGuardRecovery.dumpLine(appContext.getSharedPreferences(
                         com.bydmate.app.voice.AsrGuardRecovery.PREFS_NAME, Context.MODE_PRIVATE)))
+                    appendLine("tts_" + com.bydmate.app.voice.AsrGuardRecovery.dumpLine(appContext.getSharedPreferences(
+                        com.bydmate.app.voice.AsrGuardRecovery.TTS_PREFS_NAME, Context.MODE_PRIVATE)))
                 } catch (e: Exception) {
                     appendLine("(failed to gather asr model state: ${e.message})")
                 }

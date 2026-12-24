@@ -13,6 +13,7 @@ import java.util.IdentityHashMap
  * spec and releases the previous engine once whenever the resolved spec changes, deferring release
  * while any [transcribe] session is still collecting on that engine.
  */
+@Suppress("TooManyFunctions") // the whole ContinuousAsr contract, routed
 class LanguageRoutedAsr(
     private val language: () -> VoiceLanguage,
     private val runnable: (VoiceLanguage) -> AsrModelSpec? = AsrModelSpec::forLanguage,
@@ -79,6 +80,8 @@ class LanguageRoutedAsr(
     override fun requiresWarmBeforeListening(): Boolean = current().requiresWarmBeforeListening()
 
     override fun warmUp() = current().warmUp()
+
+    override fun restoreAfterIdle() = current().restoreAfterIdle()
 
     /** Asks every engine built so far; none is created and the active one stays. */
     override fun releaseIfIdle(idleMs: Long) {

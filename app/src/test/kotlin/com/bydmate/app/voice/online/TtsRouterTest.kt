@@ -53,6 +53,8 @@ class TtsRouterTest {
         }
         override fun stop() { stopCalls++ }
         override fun warmUp() { warmUpCalls++ }
+        var restoreCalls = 0
+        override fun restoreAfterIdle() { restoreCalls++ }
         override val speaking: StateFlow<Boolean> = MutableStateFlow(false)
         override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean {
             playPcmCalls += samples to sampleRate
@@ -461,6 +463,18 @@ class TtsRouterTest {
         TtsRouter(delegate = delegate, scope = virtualScope).prewarmNetwork()
 
         assertEquals(1, delegate.warmUpCalls)
+    }
+
+    @Test
+    fun `a wake restores the local engine only when it is the one that speaks`() {
+        val online = FakeTtsEngine()
+        TtsRouter(delegate = online, backends = listOf(CountingBackend()), selectedSource = { "minimax" })
+            .restoreAfterIdle()
+        assertEquals(0, online.restoreCalls)
+
+        val offline = FakeTtsEngine()
+        TtsRouter(delegate = offline).restoreAfterIdle()
+        assertEquals(1, offline.restoreCalls)
     }
 
     @Test

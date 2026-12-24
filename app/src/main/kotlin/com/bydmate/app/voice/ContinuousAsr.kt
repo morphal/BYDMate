@@ -29,4 +29,8 @@ interface ContinuousAsr {
     /** Frees the recognizer when nothing used it for [idleMs]; the next session loads it again
      *  while it is already listening. Default no-op. */
     fun releaseIfIdle(idleMs: Long) {}
+    /** The driver is back (screen on): loads again what [releaseIfIdle] freed, and a recognizer
+     *  still loaded counts as just used. Never loads one that was not loaded before. May block
+     *  for the load. Default no-op. */
+    fun restoreAfterIdle() {}
 }

@@ -55,13 +55,14 @@ class SherpaTtsIdleUnloadTest {
         ttsFactory = { beforeLoad(); Handle().also { built += it } },
     )
 
+    private val track = mockk<AudioTrack>(relaxed = true) {
+        every { sampleRate } returns 22_050
+        every { playbackHeadPosition } returns Int.MAX_VALUE
+        every { write(any<FloatArray>(), any(), any(), any()) } returns SAMPLES
+    }
+
     /** A track of the engine's rate, so speech reaches the fake engine without a real AudioTrack. */
     private fun SherpaTtsEngine.useFakeTrack() {
-        val track = mockk<AudioTrack>(relaxed = true) {
-            every { sampleRate } returns 22_050
-            every { playbackHeadPosition } returns Int.MAX_VALUE
-            every { write(any<FloatArray>(), any(), any(), any()) } returns SAMPLES
-        }
         primeAudibleStateForTest(track, speaking = false, pendingTargetFrames = -1)
     }
 
@@ -119,20 +120,20 @@ class SherpaTtsIdleUnloadTest {
 
     @Test fun `the stress dictionary lives with an alena engine only`() {
         val engine = engine()
-        assertFalse(marker.isLoadedForTest())
+        assertFalse(marker.isLoaded())
         engine.warmAndWait()
-        assertTrue(marker.isLoadedForTest())
+        assertTrue(marker.isLoaded())
 
         now = VOICE_IDLE_UNLOAD_MS
         engine.unloadAndWait()
-        assertFalse(marker.isLoadedForTest())
+        assertFalse(marker.isLoaded())
 
         engine.warmAndWait()
-        assertTrue(marker.isLoadedForTest())
+        assertTrue(marker.isLoaded())
         voiceId = "dmitri"
         engine.reload()
         engine.warmAndWait()
-        assertFalse(marker.isLoadedForTest())
+        assertFalse(marker.isLoaded())
     }
 
     @Test fun `android 10 head units keep the engine and its dictionary`() {
@@ -143,7 +144,7 @@ class SherpaTtsIdleUnloadTest {
         engine.warmAndWait()
 
         assertFalse(built.single().released)
-        assertTrue(marker.isLoadedForTest())
+        assertTrue(marker.isLoaded())
     }
 
     @Test fun `idle time counts from the end of a spoken phrase`() {
@@ -196,6 +197,92 @@ class SherpaTtsIdleUnloadTest {
         engine.awaitWorkerForTest()
         assertTrue(built[0].released)
         assertEquals(listOf("three"), built[1].spoken)
+    }
+
+    @Test fun `a cached phrase plays while the engine is unloaded and does not load it`() {
+        val engine = engine() // alena: the key must not depend on the unloaded stress dictionary
+        engine.useFakeTrack()
+        engine.speak("малина")
+        engine.awaitWorkerForTest()
+        now = VOICE_IDLE_UNLOAD_MS
+        engine.unloadAndWait()
+        assertTrue(built.single().released)
+
+        assertTrue(engine.speak("малина"))
+        engine.awaitWorkerForTest()
+        assertEquals(1, built.size)
+        io.mockk.verify(exactly = 2) { track.write(any<FloatArray>(), any(), any(), any()) }
+
+        engine.speak("груша")
+        engine.awaitWorkerForTest()
+        assertEquals(listOf("груша"), built[1].spoken)
+    }
+
+    @Test fun `an updated voice does not replay phrases of the old model`() {
+        voiceId = "dmitri"
+        val model = tmp.newFile("model.onnx").apply { setLastModified(1_000_000L) }
+        every { manager.onnxFile(any()) } returns model
+        val engine = engine()
+        engine.useFakeTrack()
+        engine.speak("one")
+        engine.awaitWorkerForTest()
+        now = VOICE_IDLE_UNLOAD_MS
+        engine.unloadAndWait()
+
+        model.setLastModified(2_000_000L)
+        engine.warmAndWait()
+        engine.speak("one")
+        engine.awaitWorkerForTest()
+
+        assertEquals(listOf("one"), built[1].spoken)
+    }
+
+    @Test fun `a phrase spoken without its stress dictionary is not cached`() {
+        val engine = SherpaTtsEngine(
+            manager, selectedVoice = { TtsVoiceCatalog.byId("alena") }, marker = RuStressMarker { null },
+            clock = { now }, ttsFactory = { Handle().also { built += it } },
+        )
+        engine.useFakeTrack()
+        engine.speak("малина")
+        engine.awaitWorkerForTest()
+
+        assertEquals(listOf("малина"), built.single().spoken)
+        assertEquals(0, engine.pcmCacheSizeForTest())
+    }
+
+    @Test fun `a wake brings back only an engine the idle unload freed`() {
+        val engine = engine()
+        engine.restoreAndWait()
+        assertTrue(built.isEmpty())
+
+        engine.warmAndWait()
+        now = VOICE_IDLE_UNLOAD_MS
+        engine.unloadAndWait()
+        engine.restoreAndWait()
+        assertEquals(2, built.size)
+        engine.restoreAndWait()
+        assertEquals(2, built.size)
+
+        now += VOICE_IDLE_UNLOAD_MS
+        engine.unloadAndWait()
+        engine.reload()
+        engine.restoreAndWait()
+        assertEquals(2, built.size)
+    }
+
+    @Test fun `a wake counts as use of an engine that is still loaded`() {
+        val engine = engine()
+        engine.warmAndWait()
+        now = 5 * VOICE_IDLE_UNLOAD_MS // asleep, the idle check did not run
+        engine.restoreAndWait()
+
+        engine.assertIdleCountsFrom(5 * VOICE_IDLE_UNLOAD_MS)
+    }
+
+    private fun SherpaTtsEngine.restoreAndWait() {
+        restoreAfterIdle()
+        awaitWorkerForTest() // the restore job
+        awaitWorkerForTest() // the load it queued
     }
 
     private companion object {

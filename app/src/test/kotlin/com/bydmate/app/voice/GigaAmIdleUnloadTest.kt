@@ -305,4 +305,42 @@ class GigaAmIdleUnloadTest {
         io.mockk.verify(exactly = 1) { active.releaseIfIdle(1L) }
         io.mockk.verify(exactly = 0) { active.release() }
     }
+
+    @Test fun `a wake loads again only a recognizer the idle unload freed`() {
+        val engine = engine()
+        engine.restoreAfterIdle()
+        assertTrue(built.isEmpty())
+
+        engine.warmUp()
+        now = VOICE_IDLE_UNLOAD_MS
+        engine.releaseIfIdle(VOICE_IDLE_UNLOAD_MS)
+        engine.restoreAfterIdle()
+        engine.restoreAfterIdle()
+        assertEquals(2, built.size)
+
+        engine.release()
+        engine.restoreAfterIdle()
+        assertEquals(2, built.size)
+    }
+
+    @Test fun `a wake counts as use of a recognizer that is still loaded`() {
+        val engine = engine()
+        engine.warmUp()
+        now = 5 * VOICE_IDLE_UNLOAD_MS // asleep, the idle check did not run
+        engine.restoreAfterIdle()
+        engine.releaseIfIdle(VOICE_IDLE_UNLOAD_MS)
+        assertEquals(0, built.single().closes)
+    }
+
+    @Test fun `a failed load after a wake is not repeated on the next one`() {
+        var attempts = 0
+        val engine = engine(factory = { if (++attempts > 1) error("low memory") else Recognizer() })
+        engine.warmUp()
+        now = VOICE_IDLE_UNLOAD_MS
+        engine.releaseIfIdle(VOICE_IDLE_UNLOAD_MS)
+
+        repeat(3) { engine.restoreAfterIdle() }
+
+        assertEquals(2, attempts)
+    }
 }

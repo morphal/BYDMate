@@ -46,8 +46,8 @@ class RuStressMarker(private val dictFile: () -> File?) {
         dictionary = null
     }
 
-    /** Test seam: whether a dictionary is resident. */
-    internal fun isLoadedForTest(): Boolean = dictionary != null
+    /** Whether a dictionary is resident, so [mark] really marks. */
+    internal fun isLoaded(): Boolean = dictionary != null
 
     fun mark(text: String, style: Style = Style.PLUS): String {
         val dict = dictionary ?: return text

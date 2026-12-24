@@ -40,6 +40,10 @@ interface TtsEngine {
      *  again. Never blocks the caller. */
     fun releaseIfIdle(idleMs: Long) {}
 
+    /** The driver is back (screen on): loads again what [releaseIfIdle] freed, and an engine
+     *  still loaded counts as just used. Never blocks the caller. */
+    fun restoreAfterIdle() {}
+
     /** True from the moment an utterance actually starts playing until its audio has fully
      *  drained from the output device (or stop() cuts it short). The continuous voice
      *  session mutes its mic off this real signal instead of guessing speech duration. */

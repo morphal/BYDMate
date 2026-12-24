@@ -83,7 +83,7 @@ class RuStressMarkerTest {
         val marker = RuStressMarker { dict }
         marker.load()
         marker.release()
-        assertFalse(marker.isLoadedForTest())
+        assertFalse(marker.isLoaded())
         assertEquals("Малина", marker.mark("Малина"))
 
         marker.load()
@@ -97,7 +97,7 @@ class RuStressMarkerTest {
         // The provider runs inside load(), between its start and the publish.
         marker = RuStressMarker { dict.also { marker.release() } }
         marker.load()
-        assertFalse(marker.isLoadedForTest())
+        assertFalse(marker.isLoaded())
     }
 
     // --- (d) binary search finds the first and last line of the dictionary ---

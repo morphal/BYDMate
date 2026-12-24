@@ -1,6 +1,8 @@
 package com.bydmate.app.voice
 
 import android.content.Context
+import com.bydmate.app.voice.GigaAmModelManager.Companion.sha256
+import com.bydmate.app.voice.GigaAmModelManager.Integrity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -13,6 +15,7 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 /** Downloads and unpacks a TTS voice archive, selected by [TtsVoice.modelDirId]
@@ -72,11 +75,76 @@ class TtsModelManager(
 
     suspend fun delete(modelDirId: String) {
         diskMutex.withLock {
+            unverifiedMarker(modelDirId).delete()
             baseDir(modelDirId).deleteRecursively()
             stagingDir(modelDirId).deleteRecursively()
             backupDir(modelDirId).deleteRecursively()
         }
     }
+
+    /** SHA-256 of every file of the voice, inside its dir so it is published and deleted with it. */
+    private fun manifest(dir: File) = File(dir, MANIFEST_FILE)
+
+    /** Marker: a tripped load guard once kept this voice (see [markUnverifiedKept]). */
+    private fun unverifiedMarker(modelDirId: String) = File(context.filesDir, "tts/.unverified_kept-$modelDirId")
+
+    /** Compares the voice's files with the SHA-256 recorded when they were known good. Reads the
+     *  whole model, so it runs only when the load guard tripped. */
+    suspend fun verifyIntegrity(voice: TtsVoice): Integrity = withContext(Dispatchers.IO) {
+        diskMutex.withLock {
+            val dir = baseDir(voice.modelDirId)
+            if (!isComplete(dir, voice.engine)) return@withLock Integrity.CORRUPT
+            val hashes = readManifest(dir)
+            when {
+                hashes.isEmpty() -> Integrity.UNVERIFIED
+                hashes.all { (path, want) -> File(dir, path).let { it.isFile && sha256(it) == want } } -> Integrity.INTACT
+                else -> Integrity.CORRUPT
+            }
+        }
+    }
+
+    fun unverifiedKeptBefore(modelDirId: String): Boolean = unverifiedMarker(modelDirId).isFile
+
+    /** Records that a tripped guard kept this voice: it is not preloaded at start, and the next
+     *  trip deletes it. Cleared by a successful load, a download and [delete]. */
+    suspend fun markUnverifiedKept(modelDirId: String) = withContext(Dispatchers.IO) {
+        diskMutex.withLock {
+            runCatching {
+                unverifiedMarker(modelDirId).run { parentFile?.mkdirs(); createNewFile() }
+            }
+            Unit
+        }
+    }
+
+    /** After the voice loaded: records its hashes when there are none (installs older than the
+     *  hashes) and settles a kept trip. */
+    suspend fun recordIntegrityIfMissing(voice: TtsVoice) = withContext(Dispatchers.IO) {
+        diskMutex.withLock {
+            val dir = baseDir(voice.modelDirId)
+            unverifiedMarker(voice.modelDirId).delete()
+            if (isComplete(dir, voice.engine) && !manifest(dir).isFile) writeManifest(dir)
+        }
+    }
+
+    /** Written beside, fsynced, then renamed: a power cut leaves either no manifest or a whole one. */
+    private fun writeManifest(dir: File) {
+        val lines = dir.walkTopDown()
+            .filter { it.isFile && !it.name.startsWith(MANIFEST_FILE) }
+            .joinToString("") { "${sha256(it)} ${it.relativeTo(dir).path}\n" }
+        val tmp = File(dir, "$MANIFEST_FILE.tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(lines.toByteArray())
+            out.fd.sync()
+        }
+        check(tmp.renameTo(manifest(dir))) { "failed to publish $MANIFEST_FILE" }
+    }
+
+    /** Path to hash. The hash comes first in a line: espeak-ng-data has file names with spaces. */
+    private fun readManifest(dir: File): Map<String, String> = runCatching {
+        manifest(dir).takeIf(File::isFile)?.readLines().orEmpty()
+            .filter { ' ' in it }
+            .associate { it.substringAfter(' ') to it.substringBefore(' ') }
+    }.getOrDefault(emptyMap())
 
     suspend fun download(voice: TtsVoice, onProgress: (Int) -> Unit): Result<Unit> =
         withContext(Dispatchers.IO) {
@@ -116,8 +184,11 @@ class TtsModelManager(
                             untarFlatten(tmp, staging)
                             check(isComplete(staging, voice.engine)) { "unpack produced incomplete model dir" }
                             File(staging, REVISION_FILE).writeText(voice.archiveRevision.toString())
+                            // Hashed before publishing, so the dir appears with its reference inside.
+                            writeManifest(staging)
                             // Swap via .old backup so a failed rename keeps the working voice.
                             publishStaged(staging, target, backupDir(voice.modelDirId))
+                            unverifiedMarker(voice.modelDirId).delete()
                         } catch (t: Throwable) {
                             staging.deleteRecursively()
                             throw t
@@ -171,6 +242,7 @@ class TtsModelManager(
         internal const val STRESS_DICT_FILE = "stress.tsv"
         /** Holds [TtsVoice.archiveRevision] of the unpacked archive (see isOutdated). */
         private const val REVISION_FILE = "archive-revision"
+        private const val MANIFEST_FILE = "sha256.txt"
         /** Fixed file set for a Supertonic archive: 4-model flow-matching pipeline,
          *  char-based (no tokens.txt). All 7 files must be present for the model to load. */
         internal val SUPERTONIC_FILES = listOf(

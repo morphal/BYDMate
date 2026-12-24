@@ -212,6 +212,7 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     private var users = 0 // sessions and loads that may hand out cachedRecognizer; guarded by this
     private var releasePending = false // guarded by this
     private var lastUsedMs = 0L // guarded by this
+    private var idleUnloaded = false // guarded by this; see restoreAfterIdle
     // Written under loadLock. A session remembers the count it started with, so a load that failed
     // during it fails the session instead of being tried (and counted by loadGuard) again.
     @Volatile private var loadFailures = 0
@@ -280,6 +281,7 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
 
     private fun closeAll() {
         releasePending = false
+        idleUnloaded = false
         closeRecognizer("release")
         spareVad?.let { runCatching { it.close() } }
         spareVad = null
@@ -291,7 +293,20 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     override fun releaseIfIdle(idleMs: Long) {
         if (cloudDecode != null || warmVad || users > 0) return
         if (clock() - lastUsedMs < idleMs) return
+        if (cachedRecognizer == null) return
         closeRecognizer("idle")
+        idleUnloaded = true
+    }
+
+    override fun restoreAfterIdle() {
+        synchronized(this) {
+            // The clock runs through the head unit's sleep: without this the first idle check
+            // after a wake would free the recognizer the driver is about to use.
+            lastUsedMs = clock()
+            if (!idleUnloaded) return
+            idleUnloaded = false // one attempt, a failed load is not repeated on every wake
+        }
+        warmUp()
     }
 
     /** Callers hold the monitor with users == 0. */
@@ -334,6 +349,7 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
         recordIntegrity(model = true)
         synchronized(this) {
             cachedRecognizer = handle
+            idleUnloaded = false
             lastUsedMs = clock()
         }
         val ms = (System.nanoTime() - startNs) / NANOS_PER_MS

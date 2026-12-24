@@ -20,3 +20,13 @@ internal suspend fun runVoiceIdleUnload(asr: ContinuousAsr, tts: TtsEngine) {
             .onFailure { Log.w("VoiceIdleUnload", "tts unload failed", it) }
     }
 }
+
+/** Screen on: the driver is likely back after a stop, so what the idle unload freed is loaded
+ *  before the first command. Blocks for the recognizer load. */
+internal fun restoreVoiceAfterIdle(asr: ContinuousAsr, tts: TtsEngine, voiceEnabled: Boolean, ttsEnabled: Boolean) {
+    if (!voiceEnabled) return
+    if (ttsEnabled) {
+        runCatching { tts.restoreAfterIdle() }.onFailure { Log.w("VoiceIdleUnload", "tts restore failed", it) }
+    }
+    runCatching { asr.restoreAfterIdle() }.onFailure { Log.w("VoiceIdleUnload", "asr restore failed", it) }
+}

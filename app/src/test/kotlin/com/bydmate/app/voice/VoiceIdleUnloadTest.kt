@@ -26,4 +26,21 @@ class VoiceIdleUnloadTest {
         verify(exactly = 0) { asr.warmUp() }
         verify(exactly = 0) { tts.warmUp() }
     }
+
+    @Test fun `a wake restores only what the voice settings use`() {
+        val asr = mockk<ContinuousAsr>(relaxed = true)
+        val tts = mockk<TtsEngine>(relaxed = true)
+
+        restoreVoiceAfterIdle(asr, tts, voiceEnabled = false, ttsEnabled = true)
+        verify(exactly = 0) { asr.restoreAfterIdle() }
+        verify(exactly = 0) { tts.restoreAfterIdle() }
+
+        restoreVoiceAfterIdle(asr, tts, voiceEnabled = true, ttsEnabled = false)
+        verify(exactly = 1) { asr.restoreAfterIdle() }
+        verify(exactly = 0) { tts.restoreAfterIdle() }
+
+        every { tts.restoreAfterIdle() } throws IllegalStateException("boom")
+        restoreVoiceAfterIdle(asr, tts, voiceEnabled = true, ttsEnabled = true)
+        verify(exactly = 2) { asr.restoreAfterIdle() }
+    }
 }

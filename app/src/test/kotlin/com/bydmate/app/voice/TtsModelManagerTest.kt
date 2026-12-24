@@ -3,6 +3,7 @@ package com.bydmate.app.voice
 import io.mockk.every
 import io.mockk.mockk
 import android.content.Context
+import com.bydmate.app.voice.GigaAmModelManager.Integrity
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream
@@ -440,5 +441,43 @@ class TtsModelManagerTest {
         assertFalse(m.isOutdated(dmitri))
         assertEquals("new-onnx", m.onnxFile("dmitri")?.readText())
         assertFalse("leftover .old backup dir must be removed", leftoverOld.exists())
+    }
+
+    @Test
+    fun `a downloaded voice is verified against its own hashes`() = runBlocking {
+        val filesDir = tmp.newFolder("sha1")
+        val m = servingManager(filesDir, makeArchive(mapOf(
+            "top/voice.onnx" to "onnx",
+            "top/tokens.txt" to "tokens",
+            "top/espeak-ng-data/voices/!v/Mr serious" to "espeak",
+        )))
+        val dmitri = TtsVoiceCatalog.byId("dmitri")
+        assertEquals(Integrity.CORRUPT, m.verifyIntegrity(dmitri)) // not there at all
+        m.markUnverifiedKept("dmitri")
+        assertTrue(m.download(dmitri) { }.isSuccess)
+        assertFalse(m.unverifiedKeptBefore("dmitri"))
+        assertEquals(Integrity.INTACT, m.verifyIntegrity(dmitri))
+
+        File(filesDir, "tts/dmitri/espeak-ng-data/voices/!v/Mr serious").writeText("broken")
+        assertEquals(Integrity.CORRUPT, m.verifyIntegrity(dmitri))
+    }
+
+    @Test
+    fun `a voice older than the hashes gets them once it has loaded`() = runBlocking {
+        val filesDir = tmp.newFolder("sha2")
+        seedLegacyPiperDir(filesDir, "dmitri")
+        val m = manager(filesDir)
+        val dmitri = TtsVoiceCatalog.byId("dmitri")
+        assertEquals(Integrity.UNVERIFIED, m.verifyIntegrity(dmitri))
+        m.markUnverifiedKept("dmitri")
+        assertTrue(m.unverifiedKeptBefore("dmitri"))
+
+        m.recordIntegrityIfMissing(dmitri)
+
+        assertFalse(m.unverifiedKeptBefore("dmitri"))
+        assertEquals(Integrity.INTACT, m.verifyIntegrity(dmitri))
+        File(filesDir, "tts/dmitri/model.onnx").writeText("broken")
+        m.recordIntegrityIfMissing(dmitri) // never replaces a known-good reference
+        assertEquals(Integrity.CORRUPT, m.verifyIntegrity(dmitri))
     }
 }
