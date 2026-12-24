@@ -159,6 +159,8 @@ class VoiceControllerPlaybackGateTest {
             mockk<GigaAmModelManager>(relaxed = true).also { every { it.isReady() } returns true },
             recognizerFactory = { recognizer },
             vadFactory = { vad },
+            // Loads on the session's own thread, so the trace order is deterministic.
+            loadExecutor = { it.run() },
         )
         val mic = Channel<MicFrame<Any?>>(Channel.UNLIMITED)
         val mark = CompletableDeferred<(ShortArray) -> Any?>()
@@ -190,9 +192,6 @@ class VoiceControllerPlaybackGateTest {
             mockk<AutomationEngine>(relaxed = true), resolver, orchestrator, context,
             tts, journal, asr,
             agentIdentity = { AgentIdentity("Лео", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(context),
             echoFilter = SelfEchoFilter(now = { now }))
         controller.clock = { now }
@@ -384,17 +383,19 @@ class VoiceControllerPlaybackGateTest {
             listOf(
                 "user   ptt listening=false #1",
                 "voice  session-start #2 by=#1",
-                "voice  vad-ready ms=N prebuilt=false #3",
-                "voice  tts-start #4",
-                "voice  mic-gated #5",
-                "voice  tts-end #6",
-                "voice  mic-open after_ms=200 #7",
-                "voice  heard route=nlu #8 by=#2",
+                "voice  asr-load ms=N #3",
+                "voice  vad-ready ms=N prebuilt=false #4",
+                "voice  tts-start #5",
+                "voice  mic-gated #6",
+                "voice  tts-end #7",
+                "voice  mic-open after_ms=200 #8",
+                "voice  asr-wait ms=N #9",
+                "voice  heard route=nlu #10 by=#2",
             ),
-            events.take(8),
+            events.take(10),
         )
-        assertTrue(events[8], events[8].startsWith("voice  result route=nlu outcome="))
-        assertTrue(events[8], events[8].endsWith(" #9 by=#8"))
+        assertTrue(events[10], events[10].startsWith("voice  result route=nlu outcome="))
+        assertTrue(events[10], events[10].endsWith(" #11 by=#10"))
         assertTrue(events.none { it.contains("закрой") })
     }
 

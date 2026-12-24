@@ -1,6 +1,7 @@
 package com.bydmate.app.voice
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -18,47 +19,15 @@ class RuStressMarkerTest {
         return file
     }
 
-    private fun awaitLoad(marker: RuStressMarker) {
-        val deadline = System.currentTimeMillis() + 2_000
-        while (System.currentTimeMillis() < deadline && !marker.isLoadedForTest()) Thread.sleep(10)
-    }
-
-    private fun awaitAttempt(marker: RuStressMarker) {
-        val deadline = System.currentTimeMillis() + 2_000
-        while (System.currentTimeMillis() < deadline && !marker.loadAttemptedForTest()) Thread.sleep(10)
-    }
-
     // --- (a) dictionary word gets '+' before the correct vowel, case and punctuation preserved ---
 
     @Test
     fun `mark inserts plus before the dictionary stressed vowel preserving case and punctuation`() {
         val dict = writeDict(listOf("малина" to 2, "слово" to 1))
         val marker = RuStressMarker { dict }
-        marker.preload()
-        awaitLoad(marker)
+        marker.load()
         assertEquals("Мал+ина!", marker.mark("Малина!"))
         assertEquals("сл+ово", marker.mark("слово"))
-    }
-
-    @Test
-    fun `mark uppercases the dictionary stressed vowel for Supertonic style`() {
-        val dict = writeDict(listOf("позвонит" to 3, "договор" to 3))
-        val marker = RuStressMarker { dict }
-        marker.preload()
-        awaitLoad(marker)
-        assertEquals("позвонИт", marker.mark("позвонит", RuStressMarker.Style.UPPERCASE))
-        assertEquals("договОр", marker.mark("договор", RuStressMarker.Style.UPPERCASE))
-    }
-
-    @Test
-    fun `uppercase style keeps skipped and already-marked words unchanged`() {
-        val dict = writeDict(listOf("позвонит" to 3, "ёлка" to 1, "кот" to 1))
-        val marker = RuStressMarker { dict }
-        marker.preload()
-        awaitLoad(marker)
-        assertEquals("ёлка", marker.mark("ёлка", RuStressMarker.Style.UPPERCASE))
-        assertEquals("кот", marker.mark("кот", RuStressMarker.Style.UPPERCASE))
-        assertEquals("позвонИт", marker.mark("позвонИт", RuStressMarker.Style.UPPERCASE))
     }
 
     // --- (b) yo-words, single-vowel words, out-of-dictionary words, latin/digits unchanged ---
@@ -67,8 +36,7 @@ class RuStressMarkerTest {
     fun `mark leaves yo words, single-vowel words, unknown words and non-cyrillic runs unchanged`() {
         val dict = writeDict(listOf("малина" to 2))
         val marker = RuStressMarker { dict }
-        marker.preload()
-        awaitLoad(marker)
+        marker.load()
         assertEquals("ёлка", marker.mark("ёлка")) // contains ё -- always skipped
         assertEquals("Ёлка", marker.mark("Ёлка")) // uppercase Ё too
         assertEquals("кот", marker.mark("кот")) // single vowel
@@ -77,37 +45,59 @@ class RuStressMarkerTest {
         assertEquals("мал+ина+", marker.mark("мал+ина+")) // already marked -- idempotent
     }
 
-    // --- (c) mark() before preload()/with a missing file returns text unchanged ---
+    // --- (c) mark() before load()/with a missing file returns text unchanged ---
 
     @Test
-    fun `mark returns text unchanged before preload finishes`() {
+    fun `mark returns text unchanged before load`() {
         val dict = writeDict(listOf("малина" to 2))
         val marker = RuStressMarker { dict }
-        // preload() deliberately not called
+        // load() deliberately not called
         assertEquals("Малина", marker.mark("Малина"))
     }
 
     @Test
     fun `mark returns text unchanged when the dictionary file is missing`() {
         val marker = RuStressMarker { null }
-        marker.preload()
-        awaitAttempt(marker)
+        marker.load()
         assertEquals("Малина", marker.mark("Малина"))
     }
 
     @Test
-    fun `preload can retry after the dictionary appears later`() {
+    fun `load can retry after the dictionary appears later`() {
         val file = File(tmp.root, "stress.tsv")
         val marker = RuStressMarker { file.takeIf { it.isFile } }
-        marker.preload()
-        awaitAttempt(marker)
+        marker.load()
         assertEquals("Малина", marker.mark("Малина"))
 
         file.writeText("малина\t2", Charsets.UTF_8)
-        marker.preload()
-        awaitLoad(marker)
+        marker.load()
 
         assertEquals("Мал+ина", marker.mark("Малина"))
+    }
+
+    // --- release with the engine ---
+
+    @Test
+    fun `release drops the dictionary and a later load brings it back`() {
+        val dict = writeDict(listOf("малина" to 2))
+        val marker = RuStressMarker { dict }
+        marker.load()
+        marker.release()
+        assertFalse(marker.isLoaded())
+        assertEquals("Малина", marker.mark("Малина"))
+
+        marker.load()
+        assertEquals("Мал+ина", marker.mark("Малина"))
+    }
+
+    @Test
+    fun `a release landing while the file is read leaves nothing resident`() {
+        val dict = writeDict(listOf("малина" to 2))
+        lateinit var marker: RuStressMarker
+        // The provider runs inside load(), between its start and the publish.
+        marker = RuStressMarker { dict.also { marker.release() } }
+        marker.load()
+        assertFalse(marker.isLoaded())
     }
 
     // --- (d) binary search finds the first and last line of the dictionary ---

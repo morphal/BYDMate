@@ -8,6 +8,11 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 
 ## [Unreleased]
 
+### Changed
+- Idle memory: after 10 minutes without voice use the app unloads the speech recognition and offline voice models and loads them again when the screen turns on or the voice button is pressed. The microphone opens at once and the model finishes loading while you speak, so the first reply after a pause may come slightly later; on Android 10 the voice models (recognition and speech) stay loaded as before.
+- The voice command dictionary and the stress dictionary take less memory; the stress dictionary is loaded only for the Russian voices that use it.
+- An offline voice with good files is no longer deleted after two interrupted loads: the app checks the files first and deletes the voice only when they are damaged or it still cannot load.
+
 ## [5.2.0] - 2026-12-23
 
 ### Added

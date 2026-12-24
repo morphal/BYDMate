@@ -53,6 +53,8 @@ class TtsRouterTest {
         }
         override fun stop() { stopCalls++ }
         override fun warmUp() { warmUpCalls++ }
+        var restoreCalls = 0
+        override fun restoreAfterIdle() { restoreCalls++ }
         override val speaking: StateFlow<Boolean> = MutableStateFlow(false)
         override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean {
             playPcmCalls += samples to sampleRate
@@ -440,6 +442,39 @@ class TtsRouterTest {
         assertEquals(1, delegate.playPcmCalls.size)
         assertEquals(2, backend.synthesized.size)
         assertEquals(0, delegate.warmUpCalls)
+    }
+
+    @Test
+    fun `push-to-talk warm-up with an online voice never precaches or loads the offline engine`() {
+        val backend = CountingBackend()
+        val delegate = FakeTtsEngine()
+        TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" },
+            precachePhrases = { listOf("Готово.") }, scope = virtualScope).prewarmNetwork()
+        scheduler.advanceUntilIdle()
+
+        assertEquals(1, backend.prewarmCalls)
+        assertEquals(0, backend.synthesized.size)
+        assertEquals(0, delegate.warmUpCalls)
+    }
+
+    @Test
+    fun `push-to-talk warm-up with the offline voice warms the local engine`() {
+        val delegate = FakeTtsEngine()
+        TtsRouter(delegate = delegate, scope = virtualScope).prewarmNetwork()
+
+        assertEquals(1, delegate.warmUpCalls)
+    }
+
+    @Test
+    fun `a wake restores the local engine only when it is the one that speaks`() {
+        val online = FakeTtsEngine()
+        TtsRouter(delegate = online, backends = listOf(CountingBackend()), selectedSource = { "minimax" })
+            .restoreAfterIdle()
+        assertEquals(0, online.restoreCalls)
+
+        val offline = FakeTtsEngine()
+        TtsRouter(delegate = offline).restoreAfterIdle()
+        assertEquals(1, offline.restoreCalls)
     }
 
     @Test

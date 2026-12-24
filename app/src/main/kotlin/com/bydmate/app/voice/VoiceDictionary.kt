@@ -7,13 +7,21 @@ package com.bydmate.app.voice
  * stay symbolic in the expansion ("#"), each place keeping the values it accepts. Pure.
  */
 class VoiceDictionary internal constructor(
-    private val byKey: Map<String, List<DictPhrase>>,
+    /** The index, packed to keep ~95k keys out of the Java heap as objects: every key's UTF-8
+     *  bytes back to back, sorted as unsigned bytes. */
+    private val keys: ByteArray,
+    /** Key i is keys[keyStarts[i] until keyStarts[i + 1]]; one entry more than there are keys. */
+    private val keyStarts: IntArray,
+    /** The phrases of key i are entries[entryStarts[i] until entryStarts[i + 1]], one per template
+     *  that accepts it; equal phrases are the same instance across keys. */
+    private val entries: Array<DictPhrase>,
+    private val entryStarts: IntArray,
     /** Template lines in the file. */
     val templateCount: Int,
 ) {
 
     /** Distinct word-sequence keys the dictionary indexes phrases under. */
-    val keyCount: Int get() = byKey.size
+    val keyCount: Int get() = keyStarts.size - 1
 
     /**
      * What [words] (already normalized by [words]) runs, or null when no phrase equals them or two
@@ -23,7 +31,9 @@ class VoiceDictionary internal constructor(
     fun match(words: List<String>, inCompound: Boolean = false): ParseResult? {
         val numbers = words.mapNotNull { VoiceNormalizer.number(it) }
         val key = words.joinToString(" ") { if (VoiceNormalizer.number(it) != null) NUM else it }
-        return byKey[key].orEmpty()
+        val index = find(key.toByteArray(Charsets.UTF_8))
+        if (index < 0) return null
+        return phrasesAt(index)
             .filter { !inCompound || !it.template.solo }
             .mapNotNull { it.resolve(numbers) }
             .distinct()
@@ -32,15 +42,40 @@ class VoiceDictionary internal constructor(
 
     /** Every phrase the dictionary accepts with what it runs; a phrase two templates share is
      *  listed once per template. */
-    fun phrases(): Sequence<Pair<String, ParseResult>> = byKey.asSequence().flatMap { (key, list) ->
-        list.asSequence().flatMap { p ->
+    fun phrases(): Sequence<Pair<String, ParseResult>> = (0 until keyCount).asSequence().flatMap { index ->
+        val key = keyAt(index)
+        phrasesAt(index).asSequence().flatMap { p ->
             p.tuples().asSequence().mapNotNull { t -> p.resolve(t)?.let { spell(key, t) to it } }
         }
     }
 
     /** Phrases two templates accept with different results, one line each; empty when none. */
-    fun conflicts(): List<String> = byKey.flatMap { (key, list) ->
+    fun conflicts(): List<String> = (0 until keyCount).flatMap { index ->
+        val list = phrasesAt(index)
+        if (list.size < 2) return@flatMap emptyList<String>()
+        val key = keyAt(index)
         list.flatMapIndexed { i, a -> list.drop(i + 1).mapNotNull { b -> conflict(key, a, b) } }
+    }
+
+    private fun keyAt(index: Int) = String(keys, keyStarts[index], keyStarts[index + 1] - keyStarts[index], Charsets.UTF_8)
+
+    private fun phrasesAt(index: Int): List<DictPhrase> =
+        entries.asList().subList(entryStarts[index], entryStarts[index + 1])
+
+    /** Binary search for [key]; -1 when the dictionary has no such key. */
+    private fun find(key: ByteArray): Int {
+        var lo = 0
+        var hi = keyCount - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val cmp = compareUnsigned(keys, keyStarts[mid], keyStarts[mid + 1], key, 0, key.size)
+            when {
+                cmp < 0 -> lo = mid + 1
+                cmp > 0 -> hi = mid - 1
+                else -> return mid
+            }
+        }
+        return -1
     }
 
     private fun conflict(key: String, a: DictPhrase, b: DictPhrase): String? {
@@ -75,6 +110,21 @@ class VoiceDictionary internal constructor(
         /** The words matching reads: [pack] tokens without fillers, numbers as digits. */
         fun words(text: String, pack: VoiceLangPack = VoiceLangPack.RU): List<String> =
             pack.words(text)
+
+        /** Orders [a] and [b] byte by byte as unsigned values, a prefix first: the order the
+         *  index is sorted and searched in. Not String.compareTo, which orders UTF-16 units. */
+        @Suppress("LongParameterList") // two array ranges, no allocation per comparison
+        internal fun compareUnsigned(a: ByteArray, aFrom: Int, aTo: Int, b: ByteArray, bFrom: Int, bTo: Int): Int {
+            var i = aFrom
+            var j = bFrom
+            while (i < aTo && j < bTo) {
+                val diff = (a[i].toInt() and 0xFF) - (b[j].toInt() and 0xFF)
+                if (diff != 0) return diff
+                i++
+                j++
+            }
+            return (aTo - i) - (bTo - j)
+        }
     }
 }
 

@@ -2,12 +2,9 @@ package com.bydmate.app.voice
 
 import android.util.Log
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
 
-/** Dictionary-based Russian stress marking for offline voices: VITS_MULTI needs '+' before the
- *  stressed vowel (the model reads '+' as a stress marker, tokens.txt id 40), while Supertonic
- *  is char-based and needs the stressed vowel uppercased because '+' and U+0301 are spoken
- *  incorrectly by that model family.
+/** Dictionary-based Russian stress marking for the offline VITS_MULTI voices: '+' before the
+ *  stressed vowel (the model reads '+' as a stress marker, tokens.txt id 40).
  *
  *  Backed by stress.tsv shipped inside the voice archive -- format "wordform<TAB>N", lowercase,
  *  N = 1-based index of the stressed vowel, bytewise-sorted, UTF-8, ~529k lines / ~10 MB. Loaded
@@ -15,45 +12,42 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  search over the raw UTF-8 bytes -- no HashMap, no per-entry String allocation; the file is
  *  too large for that to be free.
  *
- *  [preload] loads the dictionary on a background thread it owns, so [mark] can be called from
- *  the tts worker thread on the very first reply without paying the load latency there. [mark]
- *  only ever reads the (volatile) loaded snapshot: it returns the text unchanged until loading
- *  finishes, and forever if the file is missing or unreadable (fail-soft, like the rest of the
- *  TTS tract). */
+ *  The dictionary lives as long as the engine that reads it: [load] runs on the tts worker when
+ *  such an engine is created, so even the first reply is marked, and [release] drops it with the
+ *  engine. [mark] only reads the (volatile) loaded snapshot: it returns the text unchanged without
+ *  one, also when the file is missing or unreadable (fail-soft, like the rest of the TTS tract). */
 class RuStressMarker(private val dictFile: () -> File?) {
 
-    enum class Style { PLUS, UPPERCASE }
+    enum class Style { PLUS }
 
     @Volatile private var dictionary: Dictionary? = null
-    @Volatile private var loadAttempted = false
-    private val loadStarted = AtomicBoolean(false)
+    private var releases = 0 // guarded by this
 
-    /** Starts the background load once after success; failed/missing loads reset the gate so a
-     *  later self-heal dictionary download can call [preload] again and become effective. */
-    fun preload() {
-        if (!loadStarted.compareAndSet(false, true)) return
-        Thread({ load() }, "stress-dict-loader").apply { isDaemon = true }.start()
-    }
-
-    private fun load() {
+    /** Loads the dictionary on the calling thread; no-op when loaded. A later call retries a
+     *  missing or failed one. A [release] that lands while the file is being read wins. */
+    fun load() {
+        val releasesBefore = synchronized(this) {
+            if (dictionary != null) return
+            releases
+        }
         try {
             val file = dictFile() ?: return
             val bytes = file.readBytes()
-            dictionary = Dictionary(bytes, lineStarts(bytes))
+            val loaded = Dictionary(bytes, lineStarts(bytes))
+            synchronized(this) { if (releases == releasesBefore) dictionary = loaded }
         } catch (t: Throwable) {
             Log.w(TAG, "failed to load stress dictionary", t)
-        } finally {
-            if (dictionary == null) loadStarted.set(false)
-            loadAttempted = true
         }
     }
 
-    /** Test seam: polls whether the background load has produced a usable dictionary. */
-    internal fun isLoadedForTest(): Boolean = dictionary != null
+    @Synchronized
+    fun release() {
+        releases++
+        dictionary = null
+    }
 
-    /** Test seam: polls whether the background load has finished (successfully or not),
-     *  distinct from [isLoadedForTest] so a missing-file scenario can be waited on too. */
-    internal fun loadAttemptedForTest(): Boolean = loadAttempted
+    /** Whether a dictionary is resident, so [mark] really marks. */
+    internal fun isLoaded(): Boolean = dictionary != null
 
     fun mark(text: String, style: Style = Style.PLUS): String {
         val dict = dictionary ?: return text
@@ -82,11 +76,6 @@ class RuStressMarker(private val dictFile: () -> File?) {
         val at = vowelPositions[n - 1]
         return when (style) {
             Style.PLUS -> word.substring(0, at) + "+" + word.substring(at)
-            Style.UPPERCASE -> {
-                val stressed = word[at]
-                if (stressed.isUpperCase()) word
-                else word.substring(0, at) + stressed.uppercaseChar() + word.substring(at + 1)
-            }
         }
     }
 
@@ -106,11 +95,14 @@ class RuStressMarker(private val dictFile: () -> File?) {
          *  file's trailing newline (no phantom empty final line). */
         internal fun lineStarts(bytes: ByteArray): IntArray {
             if (bytes.isEmpty()) return IntArray(0)
-            val starts = mutableListOf(0)
-            for (i in bytes.indices) {
-                if (bytes[i] == NEWLINE && i + 1 < bytes.size) starts.add(i + 1)
-            }
-            return starts.toIntArray()
+            // Counted first: a growing list of ~529k boxed offsets would cost more than the file,
+            // and this now runs ahead of the first reply.
+            var count = 1
+            for (i in 0 until bytes.size - 1) if (bytes[i] == NEWLINE) count++
+            val starts = IntArray(count)
+            var next = 1
+            for (i in 0 until bytes.size - 1) if (bytes[i] == NEWLINE) starts[next++] = i + 1
+            return starts
         }
 
         /** Binary search over [lineStarts] for the line whose key (bytes up to the first tab)

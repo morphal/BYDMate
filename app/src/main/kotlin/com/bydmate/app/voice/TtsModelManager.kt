@@ -1,7 +1,8 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import android.util.Log
+import com.bydmate.app.voice.GigaAmModelManager.Companion.sha256
+import com.bydmate.app.voice.GigaAmModelManager.Integrity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -14,6 +15,7 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 /** Downloads and unpacks a TTS voice archive, selected by [TtsVoice.modelDirId]
@@ -31,8 +33,6 @@ class TtsModelManager(
     private fun stagingDir(modelDirId: String) = File(context.filesDir, "tts/.staging-$modelDirId")
 
     private fun backupDir(modelDirId: String) = File(context.filesDir, "tts/$modelDirId.old")
-
-    private fun stressStagingDir(modelDirId: String) = File(context.filesDir, "tts/.staging-$modelDirId-stress")
 
     fun modelDirPath(modelDirId: String): String = baseDir(modelDirId).absolutePath
 
@@ -75,11 +75,76 @@ class TtsModelManager(
 
     suspend fun delete(modelDirId: String) {
         diskMutex.withLock {
+            unverifiedMarker(modelDirId).delete()
             baseDir(modelDirId).deleteRecursively()
             stagingDir(modelDirId).deleteRecursively()
             backupDir(modelDirId).deleteRecursively()
         }
     }
+
+    /** SHA-256 of every file of the voice, inside its dir so it is published and deleted with it. */
+    private fun manifest(dir: File) = File(dir, MANIFEST_FILE)
+
+    /** Marker: a tripped load guard once kept this voice (see [markUnverifiedKept]). */
+    private fun unverifiedMarker(modelDirId: String) = File(context.filesDir, "tts/.unverified_kept-$modelDirId")
+
+    /** Compares the voice's files with the SHA-256 recorded when they were known good. Reads the
+     *  whole model, so it runs only when the load guard tripped. */
+    suspend fun verifyIntegrity(voice: TtsVoice): Integrity = withContext(Dispatchers.IO) {
+        diskMutex.withLock {
+            val dir = baseDir(voice.modelDirId)
+            if (!isComplete(dir, voice.engine)) return@withLock Integrity.CORRUPT
+            val hashes = readManifest(dir)
+            when {
+                hashes.isEmpty() -> Integrity.UNVERIFIED
+                hashes.all { (path, want) -> File(dir, path).let { it.isFile && sha256(it) == want } } -> Integrity.INTACT
+                else -> Integrity.CORRUPT
+            }
+        }
+    }
+
+    fun unverifiedKeptBefore(modelDirId: String): Boolean = unverifiedMarker(modelDirId).isFile
+
+    /** Records that a tripped guard kept this voice: it is not preloaded at start, and the next
+     *  trip deletes it. Cleared by a successful load, a download and [delete]. */
+    suspend fun markUnverifiedKept(modelDirId: String) = withContext(Dispatchers.IO) {
+        diskMutex.withLock {
+            runCatching {
+                unverifiedMarker(modelDirId).run { parentFile?.mkdirs(); createNewFile() }
+            }
+            Unit
+        }
+    }
+
+    /** After the voice loaded: records its hashes when there are none (installs older than the
+     *  hashes) and settles a kept trip. */
+    suspend fun recordIntegrityIfMissing(voice: TtsVoice) = withContext(Dispatchers.IO) {
+        diskMutex.withLock {
+            val dir = baseDir(voice.modelDirId)
+            unverifiedMarker(voice.modelDirId).delete()
+            if (isComplete(dir, voice.engine) && !manifest(dir).isFile) writeManifest(dir)
+        }
+    }
+
+    /** Written beside, fsynced, then renamed: a power cut leaves either no manifest or a whole one. */
+    private fun writeManifest(dir: File) {
+        val lines = dir.walkTopDown()
+            .filter { it.isFile && !it.name.startsWith(MANIFEST_FILE) }
+            .joinToString("") { "${sha256(it)} ${it.relativeTo(dir).path}\n" }
+        val tmp = File(dir, "$MANIFEST_FILE.tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(lines.toByteArray())
+            out.fd.sync()
+        }
+        check(tmp.renameTo(manifest(dir))) { "failed to publish $MANIFEST_FILE" }
+    }
+
+    /** Path to hash. The hash comes first in a line: espeak-ng-data has file names with spaces. */
+    private fun readManifest(dir: File): Map<String, String> = runCatching {
+        manifest(dir).takeIf(File::isFile)?.readLines().orEmpty()
+            .filter { ' ' in it }
+            .associate { it.substringAfter(' ') to it.substringBefore(' ') }
+    }.getOrDefault(emptyMap())
 
     suspend fun download(voice: TtsVoice, onProgress: (Int) -> Unit): Result<Unit> =
         withContext(Dispatchers.IO) {
@@ -119,8 +184,11 @@ class TtsModelManager(
                             untarFlatten(tmp, staging)
                             check(isComplete(staging, voice.engine)) { "unpack produced incomplete model dir" }
                             File(staging, REVISION_FILE).writeText(voice.archiveRevision.toString())
+                            // Hashed before publishing, so the dir appears with its reference inside.
+                            writeManifest(staging)
                             // Swap via .old backup so a failed rename keeps the working voice.
                             publishStaged(staging, target, backupDir(voice.modelDirId))
+                            unverifiedMarker(voice.modelDirId).delete()
                         } catch (t: Throwable) {
                             staging.deleteRecursively()
                             throw t
@@ -148,68 +216,6 @@ class TtsModelManager(
         backup.deleteRecursively()
     }
 
-    /** Supertonic archives (k2-fsa upstream) ship no stress dictionary; fetches our
-     *  stress.tsv release asset into the voice dir so UPPERCASE stress marking works.
-     *  Fail-soft: any error just leaves marking disabled. Returns true when the dict
-     *  is present (already or downloaded just now). */
-    suspend fun ensureStressDict(voice: TtsVoice): Boolean =
-        withContext(Dispatchers.IO) {
-            if (voice.engine != TtsVoiceEngine.SUPERTONIC) return@withContext true
-            val targetDir = baseDir(voice.modelDirId)
-            val targetFile = File(targetDir, STRESS_DICT_FILE)
-            if (targetFile.isFile) return@withContext true
-            if (!targetDir.isDirectory) return@withContext false
-
-            val tmp = File(context.cacheDir, "tts-${voice.modelDirId}-stress-${System.nanoTime()}.tar.bz2")
-            runCatching {
-                try {
-                    http.newCall(Request.Builder().url(STRESS_DICT_URL).build()).execute().use { resp ->
-                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                        val body = resp.body ?: error("empty response body")
-                        body.byteStream().use { input ->
-                            tmp.outputStream().use { out ->
-                                val buf = ByteArray(64 * 1024)
-                                while (true) {
-                                    ensureActive()
-                                    val n = input.read(buf); if (n < 0) break
-                                    out.write(buf, 0, n)
-                                }
-                            }
-                        }
-                    }
-                    diskMutex.withLock {
-                        ensureActive()
-                        if (!targetDir.isDirectory) return@withLock false
-                        if (targetFile.isFile) return@withLock true
-                        val staging = stressStagingDir(voice.modelDirId)
-                        staging.deleteRecursively()
-                        staging.mkdirs()
-                        try {
-                            untarFlatten(tmp, staging)
-                            val staged = File(staging, STRESS_DICT_FILE)
-                            // A truncated download or a wrong/tiny release asset can still unpack a
-                            // short but valid stress.tsv; publishing it would poison the cache
-                            // permanently (the isFile short-circuit above trusts it forever),
-                            // silently disabling stress for almost every word. Require a plausible
-                            // size so a bad asset stays retryable instead of cached.
-                            check(staged.isFile && staged.length() >= STRESS_DICT_MIN_BYTES) {
-                                "stress dictionary implausibly small (${staged.length()} bytes)"
-                            }
-                            check(staged.renameTo(targetFile)) { "failed to publish stress dictionary" }
-                            true
-                        } finally {
-                            staging.deleteRecursively()
-                        }
-                    }
-                } finally {
-                    tmp.delete()
-                }
-            }.onFailure {
-                if (it is CancellationException) throw it
-                Log.w(TAG, "failed to ensure stress dictionary for ${voice.modelDirId}", it)
-            }.getOrDefault(false)
-        }
-
     /** Archive has a single top-level folder; flatten it into [target].
      *  Tar Slip guard: [tarEntryFile], shared with GigaAmModelManager. */
     internal fun untarFlatten(archive: File, target: File) {
@@ -232,17 +238,11 @@ class TtsModelManager(
     }
 
     companion object {
-        private const val TAG = "TtsModelManager"
         const val DEFAULT_VOICE_ID = "dmitri"
-        internal const val STRESS_DICT_URL = "https://github.com/AndyShaman/BYDMate/releases/download/tts-voices-v1/stress-ru.tar.bz2"
         internal const val STRESS_DICT_FILE = "stress.tsv"
         /** Holds [TtsVoice.archiveRevision] of the unpacked archive (see isOutdated). */
         private const val REVISION_FILE = "archive-revision"
-        /** Sanity floor for a freshly downloaded dictionary: the real ru asset is ~11.9 MB /
-         *  529k lines (tts-voices-v1), so anything far smaller is a truncated or wrong asset
-         *  and must not be renamed into place (see ensureStressDict). */
-        internal const val STRESS_DICT_MIN_BYTES = 1_000_000L
-
+        private const val MANIFEST_FILE = "sha256.txt"
         /** Fixed file set for a Supertonic archive: 4-model flow-matching pipeline,
          *  char-based (no tokens.txt). All 7 files must be present for the model to load. */
         internal val SUPERTONIC_FILES = listOf(

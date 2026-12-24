@@ -1,5 +1,6 @@
 package com.bydmate.app.voice
 
+import android.os.SystemClock
 import android.util.Log
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
@@ -159,10 +160,12 @@ private class NoiseGate {
 
 /** GigaAM v3 / v4 nemo-CTC recognizer segmented by a silero VAD, for the continuous voice
  *  session. The recognizer is cached across sessions (see cachedRecognizer below) since
- *  constructing it loads the model from disk; the VAD stays per-collection, created and
+ *  constructing it loads the model from disk, and dropped after a long idle (releaseIfIdle). A
+ *  session that finds none listens at once and loads it in the background; the VAD stays per-collection, created and
  *  released in transcribe()'s finally block, so neither cancellation nor a second collect can
  *  leak or clobber a VAD handle. With [warmVad] (Android 10 head units) that per-collection VAD
  *  is built ahead of the session instead of on its path, see spareVad. */
+@Suppress("TooManyFunctions") // one owner for the recognizer and spare VAD: build, use count, unload
 internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     private val modelManager: GigaAmModelManager,
     private val recognizerFactory: () -> RecognizerHandle = { RealRecognizerHandle(modelManager) },
@@ -182,6 +185,11 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     private val cloudDecode: (suspend (FloatArray) -> Result<String>)? = null,
     /** Non-blocking readiness check for [cloudDecode] (checked by [isReady] in cloud mode). */
     private val cloudReady: () -> Boolean = { true },
+    // Test seam: where a session without a cached recognizer loads one.
+    private val loadExecutor: Executor = Executor { task ->
+        thread(name = "gigaam-load", isDaemon = true) { task.run() }
+    },
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
 ) : ContinuousAsr {
 
     // A tripped guard means the last loads aborted the whole process from native code
@@ -195,8 +203,20 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     // second on the head unit; historically ~1.3 s for v3 on the 780G, field defect APK 337) —
     // paying that on every PTT press delayed both the music duck and the first listened words.
     // The VAD stays per-collection: it is cheap and stateful, so a fresh instance per session
-    // is the safe reset.
+    // is the safe reset. Written under this engine's monitor; closed only while users == 0.
     @Volatile private var cachedRecognizer: RecognizerHandle? = null
+
+    // The monitor is only ever held briefly (session start takes it); a recognizer load, which
+    // takes seconds, has its own lock. Lock order: loadLock, then the monitor.
+    private val loadLock = Any()
+    private var users = 0 // sessions and loads that may hand out cachedRecognizer; guarded by this
+    private var releasePending = false // guarded by this
+    private var lastUsedMs = 0L // guarded by this
+    private var idleUnloaded = false // guarded by this; see restoreAfterIdle
+    // Written under loadLock. A session remembers the count it started with, so a load that failed
+    // during it fails the session instead of being tried (and counted by loadGuard) again.
+    @Volatile private var loadFailures = 0
+    private var lastLoadFailure: Throwable? = null
 
     // warmVad only: one VAD built ahead and not used yet (PR #261, DiLink 3.0 ATTO 3: building it
     // after the start cue swallowed the first words). A session takes it and owns it from then on
@@ -219,43 +239,140 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
      *  model load (field defect: first words swallowed on the first session after app start).
      *  With [warmVad] also the spare VAD. In cloud mode only the spare VAD is built (no offline
      *  recognizer). */
-    @Synchronized
     override fun warmUp() {
         if (!isReady()) return
         if (cloudDecode != null) {
-            if (warmVad && spareVad == null) runCatching { spareVad = buildVad() }
+            if (warmVad) buildSpareVad()
             return
         }
-        val recognizer = runCatching { obtainRecognizer() }
-        if (warmVad && recognizer.isSuccess && spareVad == null) runCatching { spareVad = buildVad() }
+        retain()
+        try {
+            val recognizer = runCatching { obtainRecognizer() }
+            if (warmVad && recognizer.isSuccess) buildSpareVad()
+        } finally {
+            done()
+        }
+    }
+
+    @Synchronized
+    private fun buildSpareVad() {
+        if (spareVad == null) runCatching { spareVad = buildVad() }
+    }
+
+    /** Marks the recognizer as in use. The engine is wanted again, so a release still waiting for
+     *  an earlier user is dropped. */
+    @Synchronized
+    private fun retain() {
+        users++
+        releasePending = false
+    }
+
+    @Synchronized
+    private fun done() {
+        users--
+        lastUsedMs = clock()
+        if (users == 0 && releasePending) closeAll()
     }
 
     @Synchronized
     override fun release() {
-        cachedRecognizer?.let { runCatching { it.close() } }
-        cachedRecognizer = null
+        if (users > 0) releasePending = true else closeAll()
+    }
+
+    private fun closeAll() {
+        releasePending = false
+        idleUnloaded = false
+        closeRecognizer("release")
         spareVad?.let { runCatching { it.close() } }
         spareVad = null
     }
 
-    /** Single synchronized build point for the shared recognizer: warmUp() and transcribe()
-     *  both funnel through here, so a background warm-up racing a PTT session can never each
-     *  load the GigaAM model and orphan the loser's handle. */
+    /** Drops the recognizer only: the spare VAD stays. Android 10 head units ([warmVad]) keep it
+     *  loaded, their sessions wait for a warm engine; cloud mode holds none. */
     @Synchronized
-    private fun obtainRecognizer(): RecognizerHandle =
-        cachedRecognizer ?: run {
-            // Bracket the native load with the crash-loop guard: a corrupt model aborts
-            // the process inside recognizerFactory() (SIGABRT from JNI), so only the
-            // begin mark survives — that asymmetry is how the next start detects it.
-            loadGuard?.noteLoadBegin(
-                AsrLoadGuard.ARTIFACT_RECOGNIZER,
-                modelManager.spec.id.takeIf { it.isNotBlank() },
-            )
-            val handle = recognizerFactory()
-            loadGuard?.noteLoadSuccess(AsrLoadGuard.ARTIFACT_RECOGNIZER)
-            recordIntegrity(model = true)
-            handle.also { cachedRecognizer = it }
+    override fun releaseIfIdle(idleMs: Long) {
+        if (cloudDecode != null || warmVad || users > 0) return
+        if (clock() - lastUsedMs < idleMs) return
+        if (cachedRecognizer == null) return
+        closeRecognizer("idle")
+        idleUnloaded = true
+    }
+
+    override fun restoreAfterIdle() {
+        synchronized(this) {
+            // The clock runs through the head unit's sleep: without this the first idle check
+            // after a wake would free the recognizer the driver is about to use.
+            lastUsedMs = clock()
+            if (!idleUnloaded) return
+            idleUnloaded = false // one attempt, a failed load is not repeated on every wake
         }
+        warmUp()
+    }
+
+    /** Callers hold the monitor with users == 0. */
+    private fun closeRecognizer(reason: String) {
+        val recognizer = cachedRecognizer ?: return
+        cachedRecognizer = null
+        runCatching { recognizer.close() }.onFailure { Log.w(TAG, "recognizer close failed", it) }
+        Log.i(TAG, "recognizer unloaded: reason=$reason")
+        Trace.event(TraceArea.VOICE, "asr-unload", "reason" to reason)
+    }
+
+    /** Single build point for the shared recognizer: warmUp() and transcribe() both funnel
+     *  through here, so a background warm-up racing a PTT session can never each load the GigaAM
+     *  model and orphan the loser's handle. Callers hold a use ([retain]); a load in flight is
+     *  waited for. Throws when the load fails, also when it failed since [failuresBefore]. */
+    private fun obtainRecognizer(failuresBefore: Int = loadFailures): RecognizerHandle =
+        cachedRecognizer ?: synchronized(loadLock) {
+            cachedRecognizer ?: run {
+                lastLoadFailure?.takeIf { loadFailures != failuresBefore }?.let { throw it }
+                loadRecognizer()
+            }
+        }
+
+    private fun loadRecognizer(): RecognizerHandle {
+        val startNs = System.nanoTime()
+        // Bracket the native load with the crash-loop guard: a corrupt model aborts
+        // the process inside recognizerFactory() (SIGABRT from JNI), so only the
+        // begin mark survives — that asymmetry is how the next start detects it.
+        loadGuard?.noteLoadBegin(
+            AsrLoadGuard.ARTIFACT_RECOGNIZER,
+            modelManager.spec.id.takeIf { it.isNotBlank() },
+        )
+        // A throw leaves the guard's bump in place, as before; it is only remembered and rethrown.
+        val handle = runCatching { recognizerFactory() }.onFailure {
+            lastLoadFailure = it
+            loadFailures++
+            Log.w(TAG, "recognizer load failed", it)
+        }.getOrThrow()
+        loadGuard?.noteLoadSuccess(AsrLoadGuard.ARTIFACT_RECOGNIZER)
+        recordIntegrity(model = true)
+        synchronized(this) {
+            cachedRecognizer = handle
+            idleUnloaded = false
+            lastUsedMs = clock()
+        }
+        val ms = (System.nanoTime() - startNs) / NANOS_PER_MS
+        Log.i(TAG, "recognizer loaded: ms=$ms")
+        Trace.event(TraceArea.VOICE, "asr-load", "ms" to ms)
+        return handle
+    }
+
+    /** Loads the recognizer beside a session that is already listening. A failure is kept for the
+     *  session's first decode, see [obtainRecognizer]. */
+    private fun loadInBackground(failuresBefore: Int) {
+        retain()
+        runCatching {
+            loadExecutor.execute {
+                try {
+                    // Logged and remembered by loadRecognizer; thrown here it would kill the process.
+                    runCatching { obtainRecognizer(failuresBefore) }
+                } finally {
+                    done()
+                }
+            }
+        }.onFailure { done() }.getOrThrow() // a task that never started cannot return its use
+    }
 
     // Same crash-loop bracket as the recognizer: the silero VAD is a native .onnx load
     // too, and a corrupt file aborts the process the same way. Separate artifact key so
@@ -310,14 +427,43 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = flow {
         if (!isReady()) return@flow
         val cloud = cloudDecode
-        // All offline builds go through the synchronized obtainRecognizer(): warmUp() (fired from
-        // TrackingService/SettingsViewModel outside VoiceController's busy gate) is a second
-        // call site into this engine, so the old unsynchronized check-then-act could have
-        // double-loaded the model and orphaned one handle.
-        val recognizer = if (cloud == null) obtainRecognizer() else null
+        if (cloud == null) retain()
+        try {
+            val failuresBefore = loadFailures
+            val cold = cloud == null && cachedRecognizer == null
+            // Android 10 head units load before they listen, as they always have. Elsewhere the
+            // mic opens now and the first decode waits for whatever the load still needs.
+            if (cold) if (warmVad) obtainRecognizer(failuresBefore) else loadInBackground(failuresBefore)
+            var waitTraced = !cold
+            val decode: suspend (FloatArray) -> ContinuousAsrEvent? = { segment ->
+                if (cloud != null) {
+                    decodeInCloud(segment, cloud)
+                } else {
+                    val waitNs = System.nanoTime()
+                    val recognizer = obtainRecognizer(failuresBefore)
+                    if (!waitTraced) {
+                        waitTraced = true
+                        val ms = (System.nanoTime() - waitNs) / NANOS_PER_MS
+                        Log.i(TAG, "first segment waited for the recognizer: ms=$ms")
+                        Trace.event(TraceArea.VOICE, "asr-wait", "ms" to ms)
+                    }
+                    decodeOffline(segment, recognizer)
+                }
+            }
+            listen(pcm, decode)
+        } finally {
+            if (cloud == null) done()
+        }
+    }
+
+    /** One collection over its own VAD. */
+    private suspend fun FlowCollector<ContinuousAsrEvent>.listen(
+        pcm: Flow<ShortArray>,
+        decode: suspend (FloatArray) -> ContinuousAsrEvent?,
+    ) {
         val vadStartNs = System.nanoTime()
         val spare = if (warmVad) synchronized(this@GigaAmAsrEngine) { spareVad.also { spareVad = null } } else null
-        val vad = spare ?: buildVad()   // recognizer is cached -- no paired close needed on this throw path
+        val vad = spare ?: buildVad()
         val noise = NoiseGate()
         try {
             // One line per session on every car: how long the session waited for its VAD, so a
@@ -327,7 +473,7 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
             Trace.event(TraceArea.VOICE, "vad-ready", "ms" to vadMs, "prebuilt" to (spare != null))
             if (warmVad) prewarmNextVad()
             val preRoll = if (preRollMs > 0) SpeechPreRoll(preRollMs * SAMPLE_RATE / 1000) else null
-            collectFrames(pcm, vad, preRoll, noise) { segment -> decodeSegment(segment, recognizer, cloud) }
+            collectFrames(pcm, vad, preRoll, noise, decode)
         } finally {
             noise.summary()
             vad.close()   // recognizer intentionally NOT closed: cached for the next session
@@ -407,20 +553,16 @@ private fun popSegment(vad: VadHandle, preRoll: SpeechPreRoll?): FloatArray {
     return preRoll.finish(start, raw)
 }
 
-private suspend fun decodeSegment(
+private suspend fun decodeInCloud(
     segment: FloatArray,
-    recognizer: RecognizerHandle?,
-    cloud: (suspend (FloatArray) -> Result<String>)?,
-): ContinuousAsrEvent? {
-    if (cloud != null) {
-        return cloud(segment).fold(
-            onSuccess = { text -> text.takeIf { it.isNotBlank() }?.let { ContinuousAsrEvent.Utterance(it) } },
-            onFailure = { err ->
-                val reason = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
-                ContinuousAsrEvent.DecodeFailed(reason)
-            },
-        )
-    }
-    val text = recognizer!!.decode(segment)
-    return text.takeIf { it.isNotBlank() }?.let { ContinuousAsrEvent.Utterance(it) }
-}
+    cloud: suspend (FloatArray) -> Result<String>,
+): ContinuousAsrEvent? = cloud(segment).fold(
+    onSuccess = { text -> text.takeIf { it.isNotBlank() }?.let { ContinuousAsrEvent.Utterance(it) } },
+    onFailure = { err ->
+        val reason = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+        ContinuousAsrEvent.DecodeFailed(reason)
+    },
+)
+
+private fun decodeOffline(segment: FloatArray, recognizer: RecognizerHandle): ContinuousAsrEvent? =
+    recognizer.decode(segment).takeIf { it.isNotBlank() }?.let { ContinuousAsrEvent.Utterance(it) }

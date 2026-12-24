@@ -30,13 +30,11 @@ class VoiceModelDownloadsTest {
     private fun TestScope.buildHolder(
         tts: TtsModelManager = mockk(relaxed = true),
         gigaAm: GigaAmModelManager = mockk(relaxed = true),
-        ruStressMarker: RuStressMarker = mockk(relaxed = true),
         continuousAsr: ContinuousAsr = mockk(relaxed = true),
         asrManager: (AsrModelSpec) -> GigaAmModelManager = { gigaAm },
     ): VoiceModelDownloads = VoiceModelDownloads(
         tts = tts,
         gigaAm = gigaAm,
-        ruStressMarker = ruStressMarker,
         continuousAsr = continuousAsr,
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
         asrManager = asrManager,
@@ -61,15 +59,13 @@ class VoiceModelDownloadsTest {
     )
 
     @Test
-    fun `downloadTts success marks voice ready, clears progress and preloads stress dict`() = runTest {
+    fun `downloadTts success marks voice ready and clears progress`() = runTest {
         val tts = mockk<TtsModelManager>(relaxed = true)
-        val ruStressMarker = mockk<RuStressMarker>(relaxed = true)
         val alena = TtsVoiceCatalog.byId("alena")
         coEvery { tts.download(alena, any()) } returns Result.success(Unit)
-        coEvery { tts.ensureStressDict(alena) } returns true
         every { tts.isReady(alena) } returns true
 
-        val holder = buildHolder(tts = tts, ruStressMarker = ruStressMarker)
+        val holder = buildHolder(tts = tts)
         advanceUntilIdle()
 
         holder.downloadTts("alena")
@@ -79,7 +75,6 @@ class VoiceModelDownloadsTest {
         assertTrue("alena" in state.ttsReady)
         assertFalse("alena" in state.ttsProgress)
         assertFalse("alena" in state.ttsFailed)
-        verify(exactly = 1) { ruStressMarker.preload() }
     }
 
     @Test

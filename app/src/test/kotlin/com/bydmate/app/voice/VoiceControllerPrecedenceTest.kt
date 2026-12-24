@@ -84,9 +84,6 @@ class VoiceControllerPrecedenceTest {
             audioCapture, dispatcher, mockk(relaxed = true), gate,
             engine, resolver, agent, ctx, tts, journal, asr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(ctx),
         )
         return Rig(controller, asr, dispatcher, engine, journal).also { r ->

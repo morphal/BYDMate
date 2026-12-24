@@ -256,13 +256,11 @@ class SettingsViewModelTest {
     private fun buildVoiceModelDownloads(
         tts: com.bydmate.app.voice.TtsModelManager = mockk(relaxed = true),
         gigaAm: com.bydmate.app.voice.GigaAmModelManager = mockk(relaxed = true),
-        ruStressMarker: com.bydmate.app.voice.RuStressMarker = com.bydmate.app.voice.RuStressMarker { null },
         continuousAsr: com.bydmate.app.voice.ContinuousAsr = mockk(relaxed = true),
         asrManager: (com.bydmate.app.voice.AsrModelSpec) -> com.bydmate.app.voice.GigaAmModelManager = { gigaAm },
     ): com.bydmate.app.voice.VoiceModelDownloads = com.bydmate.app.voice.VoiceModelDownloads(
         tts = tts,
         gigaAm = gigaAm,
-        ruStressMarker = ruStressMarker,
         continuousAsr = continuousAsr,
         scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + testDispatcher),
         asrManager = asrManager,

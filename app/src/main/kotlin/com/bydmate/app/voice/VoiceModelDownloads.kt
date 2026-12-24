@@ -24,7 +24,6 @@ import javax.inject.Singleton
 class VoiceModelDownloads @Suppress("LongParameterList") internal constructor(
     private val tts: TtsModelManager,
     private val gigaAm: GigaAmModelManager,
-    private val ruStressMarker: RuStressMarker,
     private val continuousAsr: ContinuousAsr,
     private val scope: CoroutineScope,
     private val asrManager: (AsrModelSpec) -> GigaAmModelManager = { gigaAm },
@@ -34,12 +33,10 @@ class VoiceModelDownloads @Suppress("LongParameterList") internal constructor(
         tts: TtsModelManager,
         gigaAm: GigaAmModelManager,
         asrModels: AsrModels,
-        ruStressMarker: RuStressMarker,
         continuousAsr: ContinuousAsr,
     ) : this(
         tts = tts,
         gigaAm = gigaAm,
-        ruStressMarker = ruStressMarker,
         continuousAsr = continuousAsr,
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
         asrManager = asrModels::manager,
@@ -153,9 +150,6 @@ class VoiceModelDownloads @Suppress("LongParameterList") internal constructor(
                         }
                     }
                     coroutineContext.ensureActive()
-                    if (result.isSuccess && tts.ensureStressDict(voice)) {
-                        ruStressMarker.preload()
-                    }
                     val ready = tts.isReady(voice)
                     val err = result.exceptionOrNull()
                     if (err == null) {

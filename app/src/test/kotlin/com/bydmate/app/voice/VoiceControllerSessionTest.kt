@@ -192,9 +192,6 @@ class VoiceControllerSessionTest {
         return VoiceController(audioCapture, dispatcher, earcon, gate,
             automationEngine, automationResolver, agentOrchestrator, context,
             ttsEngine, journal, continuousAsr, agentIdentity = agentIdentity,
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(context))
     }
 
@@ -611,9 +608,6 @@ class VoiceControllerSessionTest {
             automationEngine, automationResolver, agentOrchestrator, mockk<Context>(relaxed = true),
             quietTtsEngine(), VoiceJournal(), fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
 
         controller.onPttPressed()
@@ -805,9 +799,6 @@ class VoiceControllerSessionTest {
             automationEngine, automationResolver, agentOrchestrator, mockk<Context>(relaxed = true),
             ttsEngine, VoiceJournal(), fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
         // The call-time stamp, then one read per captured frame.
         controller.clock = frameClock(1_000L, 1_100L, 1_500L)
@@ -865,9 +856,6 @@ class VoiceControllerSessionTest {
             automationEngine, automationResolver, agentOrchestrator, mockk<Context>(relaxed = true),
             ttsEngine, VoiceJournal(), fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
 
         controller.onPttPressed()
@@ -2079,9 +2067,6 @@ class VoiceControllerSessionTest {
             automationEngine, automationResolver, agentOrchestrator, mockk<Context>(relaxed = true),
             ttsEngine, VoiceJournal(), fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
 
         controller.onPttPressed()

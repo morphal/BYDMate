@@ -38,6 +38,9 @@ class GigaAmSegmenterTest {
     private fun notReadyModelManager(): GigaAmModelManager =
         mockk<GigaAmModelManager>(relaxed = true).also { every { it.isReady() } returns false }
 
+    /** Loads inside the session's own thread, so counts and trace order are deterministic. */
+    private val inline = Executor { it.run() }
+
     // Scripts one isSpeechDetected()/segment outcome per acceptWaveform() call, in order.
     // Out-of-range calls repeat the last entry (needed for the infinite-flow cancellation test).
     // Default (no args): silence forever, no segment -- fine for tests that only care about
@@ -155,6 +158,7 @@ class GigaAmSegmenterTest {
             readyModelManager(),
             { FakeRecognizerHandle("").also { recognizers += it } },
             { FakeVadHandle(listOf(FakeVadHandle.FrameScript(speech = false))).also { vads += it } },
+            loadExecutor = inline,
         )
         val stream = engine.transcribe(flow { repeat(10) { emit(ShortArray(320)); delay(10) } })
 
@@ -206,6 +210,7 @@ class GigaAmSegmenterTest {
             modelManager = readyModelManager(),
             recognizerFactory = { recognizerCreations++; FakeRecognizerHandle(onClose = { recognizerClosed++ }) },
             vadFactory = { vadCreations++; FakeVadHandle() },
+            loadExecutor = inline,
         )
         engine.transcribe(flowOf(ShortArray(160))).collect {}
         engine.transcribe(flowOf(ShortArray(160))).collect {}
@@ -271,7 +276,7 @@ class GigaAmSegmenterTest {
         val guard = mockk<AsrLoadGuard>(relaxed = true)
         every { guard.isTripped() } returns false
         val engine = GigaAmAsrEngine(
-            readyModelManager(), { FakeRecognizerHandle() }, { FakeVadHandle() }, guard)
+            readyModelManager(), { FakeRecognizerHandle() }, { FakeVadHandle() }, guard, loadExecutor = inline)
 
         engine.transcribe(flowOf(ShortArray(160))).collect {}
 
@@ -448,15 +453,18 @@ class GigaAmSegmenterTest {
             FakeVadHandle.FrameScript(speech = true),
             FakeVadHandle.FrameScript(speech = false, segment = floatArrayOf(0.1f)),
         ))
-        val engine = GigaAmAsrEngine(readyModelManager(), { FakeRecognizerHandle("открой окно") }, { vad })
+        val engine = GigaAmAsrEngine(
+            readyModelManager(), { FakeRecognizerHandle("открой окно") }, { vad }, loadExecutor = inline)
 
         engine.transcribe(List(2) { ShortArray(320) { 1000 } }.asFlow()).toList()
 
         // Plus one summary line per session: loudness and counts only, never audio or text.
         assertEquals(
             listOf(
-                "voice  vad-ready ms=N prebuilt=false #1",
-                "voice  vad-summary heard_ms=40 speech_ms=20 segments=1 noise_flushes=0 floor=1000 noisy=false #2",
+                "voice  asr-load ms=N #1",
+                "voice  vad-ready ms=N prebuilt=false #2",
+                "voice  asr-wait ms=N #3",
+                "voice  vad-summary heard_ms=40 speech_ms=20 segments=1 noise_flushes=0 floor=1000 noisy=false #4",
             ),
             trace.events().map { it.replace(Regex(""" ms=\d+"""), " ms=N") },
         )
@@ -470,8 +478,9 @@ class GigaAmSegmenterTest {
 
         assertEquals(
             listOf(
-                "voice  vad-ready ms=N prebuilt=true #1",
-                "voice  vad-summary heard_ms=10 speech_ms=0 segments=0 noise_flushes=0 floor=0 noisy=false #2",
+                "voice  asr-load ms=N #1",
+                "voice  vad-ready ms=N prebuilt=true #2",
+                "voice  vad-summary heard_ms=10 speech_ms=0 segments=0 noise_flushes=0 floor=0 noisy=false #3",
             ),
             trace.events().map { it.replace(Regex(""" ms=\d+"""), " ms=N") },
         )

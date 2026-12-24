@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.voice.AsrGuardRecovery.Outcome
 import com.bydmate.app.voice.GigaAmModelManager.Integrity
+import io.mockk.every
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -126,5 +127,30 @@ class AsrGuardRecoveryTest {
             "guard_recovery: kept_intact=2 kept_unverified=0 deleted=0 last=kept_intact integrity=intact recognizer=2 vad=0",
             AsrGuardRecovery.dumpLine(journal),
         )
+    }
+
+    @Test fun `a tripped voice guard keeps intact files once and deletes a corrupt voice`() = runBlocking {
+        val voice = TtsVoiceCatalog.byId("dmitri")
+        val manager = io.mockk.mockk<TtsModelManager>(relaxed = true)
+        fun tripped(): AsrLoadGuard {
+            val before = AsrLoadGuard(context)
+            repeat(AsrLoadGuard.TRIP_THRESHOLD) { before.noteLoadBegin(AsrLoadGuard.ARTIFACT_TTS) }
+            return AsrLoadGuard(context)
+        }
+
+        io.mockk.coEvery { manager.verifyIntegrity(voice) } returns Integrity.INTACT
+        assertEquals(Outcome.KEPT_INTACT, AsrGuardRecovery.tts(tripped(), manager, voice, journal).run())
+        io.mockk.coVerify(exactly = 0) { manager.delete(any()) }
+        io.mockk.coVerify(exactly = 1) { manager.markUnverifiedKept("dmitri") }
+        assertTrue(AsrGuardRecovery.dumpLine(journal).contains("tts=2"))
+
+        // No load succeeded since: the voice aborts on this car, keeping it would crash every press.
+        every { manager.unverifiedKeptBefore("dmitri") } returns true
+        assertEquals(Outcome.DELETED, AsrGuardRecovery.tts(tripped(), manager, voice, journal).run())
+        every { manager.unverifiedKeptBefore("dmitri") } returns false
+
+        io.mockk.coEvery { manager.verifyIntegrity(voice) } returns Integrity.CORRUPT
+        assertEquals(Outcome.DELETED, AsrGuardRecovery.tts(tripped(), manager, voice, journal).run())
+        io.mockk.coVerify(exactly = 2) { manager.delete("dmitri") }
     }
 }

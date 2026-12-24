@@ -8,6 +8,8 @@ import android.media.PlaybackParams
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import com.bydmate.app.diagnostics.Trace
+import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.platform.LegacyHeadUnit
 import com.bydmate.app.voice.online.TtsRouter
 import com.k2fsa.sherpa.onnx.GenerationConfig
@@ -20,12 +22,15 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 /** JNI-shape-pinned callback: sherpa-onnx native code looks up
  *  invoke([F)Ljava/lang/Integer; via GetMethodID on this exact class. A Kotlin
@@ -38,6 +43,34 @@ internal class TtsSamplesCallback(
     override fun invoke(samples: FloatArray): Int = onSamples(samples)
 }
 
+/** The loaded synthesis engine behind primitive signatures, so unit tests can stand in for
+ *  OfflineTts (its native library cannot load on the JVM). Used on the tts worker only. */
+internal interface TtsHandle {
+    fun sampleRate(): Int
+    fun generate(text: String, speakerId: Int, speed: Float, extra: Map<String, String>?, callback: TtsSamplesCallback)
+    fun release()
+}
+
+private class RealTtsHandle(private val tts: OfflineTts) : TtsHandle {
+    override fun sampleRate(): Int = tts.sampleRate()
+
+    override fun generate(
+        text: String,
+        speakerId: Int,
+        speed: Float,
+        extra: Map<String, String>?,
+        callback: TtsSamplesCallback,
+    ) {
+        if (extra != null) {
+            tts.generateWithConfigAndCallback(text, GenerationConfig(sid = speakerId, speed = speed, extra = extra), callback)
+        } else {
+            tts.generateWithCallback(text, sid = speakerId, speed = speed, callback)
+        }
+    }
+
+    override fun release() = tts.release()
+}
+
 /** sherpa-onnx piper VITS TTS. All JNI access is confined to this class and
  *  runs on a single worker thread; construction touches no native code.
  *  Streaming: generateWithCallback feeds float PCM chunks into an
@@ -45,7 +78,7 @@ internal class TtsSamplesCallback(
  *  Each speak() supersedes queued/playing speech via a generation counter;
  *  stop() invalidates all pending jobs. */
 @Suppress("LongParameterList") // injected runtime config lambdas and test seams
-class SherpaTtsEngine(
+class SherpaTtsEngine internal constructor(
     private val modelManager: TtsModelManager,
     private val selectedVoice: () -> TtsVoice = { TtsVoiceCatalog.byId(TtsModelManager.DEFAULT_VOICE_ID) },
     private val rate: () -> Float = { 1.0f },
@@ -53,10 +86,25 @@ class SherpaTtsEngine(
     private val marker: RuStressMarker = RuStressMarker { null },
     private val loadGuard: AsrLoadGuard? = null,
     private val voiceLanguage: () -> VoiceLanguage = { VoiceLanguage.RU },
+    // Android 10 head units keep the engine resident, as the recognizer (see warmVad).
+    private val keepLoaded: Boolean = false,
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
+    private val integrityExecutor: Executor = Executor { task ->
+        thread(name = "tts-integrity", isDaemon = true) { task.run() }
+    },
+    // Test seam: stands in for createTts().
+    private val ttsFactory: (() -> TtsHandle?)? = null,
 ) : TtsEngine {
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "tts-worker") }
-    @Volatile private var tts: OfflineTts? = null
+    @Volatile private var tts: TtsHandle? = null
+    private var lastUsedMs = 0L // worker-thread-confined
+    private var idleUnloaded = false // worker-thread-confined; see restoreAfterIdle
+    // Output rate of the last engine created since reload(): lets a cached phrase play while the
+    // engine itself is unloaded. Worker-thread-confined.
+    private var engineRate: Int? = null
+    private var modelStamp: Long? = null // mtime of the loaded model file, worker-thread-confined
+    private val integrityQueued = mutableSetOf<String>() // model dirs, worker-thread-confined
     @Volatile private var track: AudioTrack? = null
     private val generation = AtomicInteger(0)
 
@@ -79,12 +127,6 @@ class SherpaTtsEngine(
     // tail (reply cut mid-word, field defect APK 347), which replayed at the start of the
     // NEXT reply; the same short target also let audible() unmute the mic mid-speech.
     private var trackFramesWritten = 0L
-
-    init {
-        // First engine creation preloads the dictionary too, so the very first reply after app
-        // start doesn't pay the load latency (reload() covers voice switches afterwards).
-        marker.preload()
-    }
 
     // Frame position the currently written audio should reach once fully played, or -1 when
     // nothing is in flight (drained, or never started). audible() compares this against the
@@ -118,13 +160,16 @@ class SherpaTtsEngine(
      *  against the currently selected voice. Runs on the worker thread since tts/track
      *  are only ever touched there; bumps generation first so any job already queued
      *  against the old engine is dropped instead of speaking mid-switch. The PCM cache goes
-     *  with them: a voice/model switch invalidates every synthesized sample. */
+     *  with them: a voice/model switch invalidates every synthesized sample. The stress
+     *  dictionary goes too; the next engine that needs it loads it again. */
     override fun reload() {
         generation.incrementAndGet()
-        marker.preload()
         worker.execute {
             runCatching { tts?.release() }
             tts = null
+            idleUnloaded = false
+            engineRate = null
+            marker.release()
             runCatching { track?.release() }
             track = null
             pcmCache.clear()
@@ -140,12 +185,84 @@ class SherpaTtsEngine(
     override fun warmUp() {
         if (!isReady()) return
         worker.execute {
-            if (tts != null) return@execute
-            createTts()?.also {
-                tts = it
-                Log.i(TAG, "engine warmed: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
+            try {
+                if (tts != null) return@execute
+                loadEngine()?.also {
+                    Log.i(TAG, "engine warmed: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
+                }
+            } finally {
+                stampUse()
             }
         }
+    }
+
+    /** Frees the engine (and the stress dictionary) after [idleMs] without use. Speech, the
+     *  generation, the PCM cache and the track are left alone; decided on the worker, so a job
+     *  queued earlier counts as use. */
+    override fun releaseIfIdle(idleMs: Long) {
+        if (keepLoaded) return
+        worker.execute {
+            val engine = tts ?: return@execute
+            val idle = clock() - lastUsedMs
+            if (idle < idleMs) return@execute
+            runCatching { engine.release() }.onFailure { Log.w(TAG, "tts release failed", it) }
+            tts = null
+            idleUnloaded = true
+            marker.release()
+            Log.i(TAG, "engine unloaded: idleMs=$idle")
+            Trace.event(TraceArea.VOICE, "tts-unload", "idle_ms" to idle)
+        }
+    }
+
+    override fun restoreAfterIdle() {
+        worker.execute {
+            // The clock runs through the head unit's sleep: without this the first idle check
+            // after a wake would free the engine the driver is about to use.
+            stampUse()
+            if (!idleUnloaded) return@execute
+            idleUnloaded = false // one attempt, a failed load is not repeated on every wake
+            warmUp()
+        }
+    }
+
+    /** Worker only: creates the engine, with the stress dictionary when this voice reads it. */
+    private fun loadEngine(): TtsHandle? {
+        val startNs = System.nanoTime()
+        val created = (if (ttsFactory != null) ttsFactory.invoke() else createTts()) ?: return null
+        tts = created
+        idleUnloaded = false
+        engineRate = created.sampleRate()
+        recordIntegrity(selectedVoice())
+        // A voice update replaces the files without a reload(): phrases of the old model go.
+        val stamp = modelManager.onnxFile(selectedVoice().modelDirId)?.lastModified()
+        if (stamp != modelStamp) pcmCache.clear()
+        modelStamp = stamp
+        if (needsStress(selectedVoice(), voiceLanguage())) marker.load()
+        val ms = (System.nanoTime() - startNs) / 1_000_000
+        Log.i(TAG, "engine loaded: ms=$ms")
+        Trace.event(TraceArea.VOICE, "tts-load", "ms" to ms)
+        return created
+    }
+
+    private fun needsStress(voice: TtsVoice, language: VoiceLanguage): Boolean =
+        voice.engine == TtsVoiceEngine.VITS_MULTI && language == VoiceLanguage.RU
+
+    /** Once per process and model, off the worker: files the native loader just accepted get their
+     *  SHA-256 recorded when none is, so a later tripped load guard can tell a process kill from
+     *  a corrupt file instead of deleting the voice. */
+    private fun recordIntegrity(voice: TtsVoice) {
+        if (!integrityQueued.add(voice.modelDirId)) return
+        runCatching {
+            integrityExecutor.execute {
+                runCatching { runBlocking { modelManager.recordIntegrityIfMissing(voice) } }
+                    .onFailure { Log.w(TAG, "integrity record failed: ${it.message}") }
+            }
+        }
+    }
+
+    /** Worker only: the end of a job that used the engine; the idle time counts from here. */
+    private fun stampUse() {
+        if (tts != null) lastUsedMs = clock()
     }
 
     override fun speak(text: String): Boolean {
@@ -163,34 +280,38 @@ class SherpaTtsEngine(
             _speaking.value = true
             try {
                 runCatching {
-                    val engine = tts ?: createTts()?.also {
+                    val voice = selectedVoice()
+                    val language = voiceLanguage()
+                    val speed = TtsTuning.speed(rate())
+                    val livelinessValue = liveliness()
+                    fun cacheKey(sampleRate: Int) = pcmCacheKey(
+                        voice.id, voice.speakerId, speed, livelinessValue, sampleRate, text, language,
+                    )
+                    // Looked up before the engine: a phrase already in memory must not wait for a
+                    // model unloaded as idle, nor load it.
+                    val cached = engineRate?.takeIf { pcmCacheable(text) }?.let { pcmCache[cacheKey(it)] }
+                    if (cached != null) Log.i(TAG, "pcm cache hit: len=${text.length}")
+                    val engine = if (cached != null) null else tts ?: loadEngine()?.also {
                         Log.i(TAG, "engine created: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
-                        tts = it
                     } ?: run {
                         Log.w(TAG, "createTts returned null for voice=${selectedVoice().id}")
                         return@execute
                     }
-                    val voice = selectedVoice()
-                    val language = voiceLanguage()
-                    val out = ensureTrackForRate(engine.sampleRate(), tailOwnerGen = myGen)
-                    val synthesisText = textForSynthesis(voice.engine, text, marker::mark, language)
-                    val speed = TtsTuning.speed(rate())
-                    val cacheKey = if (pcmCacheable(text)) {
-                        pcmCacheKey(
-                            voice.id, voice.speakerId, speed, liveliness(), engine.sampleRate(),
-                            synthesisText, language,
-                        )
-                    } else null
-                    val cached = cacheKey?.let { pcmCache[it] }
-                    if (cached != null) Log.i(TAG, "pcm cache hit: len=${text.length}")
+                    val sampleRate = engine?.sampleRate() ?: checkNotNull(engineRate)
+                    val out = ensureTrackForRate(sampleRate, tailOwnerGen = myGen)
                     val samples = cached ?: accumulateSentence(
-                        generate = generateSentence(engine, synthesisText, voice, speed, language),
+                        generate = generateSentence(
+                            checkNotNull(engine), textForSynthesis(voice.engine, text, marker::mark, language),
+                            voice, speed, language,
+                        ),
                         stillCurrent = { generation.get() == myGen },
                     ).also { Log.i(TAG, "synth done: samples=${it?.size} generation ok=${generation.get() == myGen}") }
                     if (samples != null && samples.isNotEmpty() && generation.get() == myGen) {
                         // Only a complete, still-current sentence goes into the cache: accumulateSentence
                         // returns null when superseded, and a partial buffer would be replayed forever.
-                        if (cached == null && cacheKey != null) pcmCache[cacheKey] = samples.copyOf()
+                        // Nor does a phrase whose stress dictionary failed to load.
+                        val stressed = !needsStress(voice, language) || marker.isLoaded()
+                        if (cached == null && stressed && pcmCacheable(text)) pcmCache[cacheKey(sampleRate)] = samples.copyOf()
                         // Start playback only now that the sentence is in hand: a track left
                         // ACTIVE and starving through multi-second synthesis gets underrun-
                         // disabled by AudioFlinger (BUFFER TIMEOUT), and this HAL never
@@ -206,7 +327,7 @@ class SherpaTtsEngine(
                             write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
                             publish = {
                                 pendingTarget = PendingTarget(myGen, trackFramesWritten + samples.size)
-                                stampAudibleClock(samples.size, engine.sampleRate())
+                                stampAudibleClock(samples.size, sampleRate)
                             },
                             stillCurrent = { generation.get() == myGen },
                             retract = { pendingTarget = null; audibleUntilMs = 0L },
@@ -223,7 +344,7 @@ class SherpaTtsEngine(
                         val timeout = queueDrainTimeoutMs(
                             targetFrames = trackFramesWritten,
                             currentFrames = playbackFrames(out),
-                            sampleRate = engine.sampleRate(),
+                            sampleRate = sampleRate,
                         )
                         awaitPlaybackDrain(out, trackFramesWritten, myGen, timeout)
                         // Park the drained track: left PLAYING on an empty buffer AudioFlinger
@@ -235,6 +356,7 @@ class SherpaTtsEngine(
                     }
                 }.onFailure { Log.w(TAG, "tts speak failed", it) }
             } finally {
+                stampUse()
                 if (generation.get() == myGen) {
                     pendingTarget = null
                     _speaking.value = false
@@ -531,6 +653,11 @@ class SherpaTtsEngine(
         audibleUntilMs = maxOf(audibleUntilMs, now) + writtenFrames * 1000L / sampleRate
     }
 
+    /** Test seam: returns once every job queued so far has run. */
+    internal fun awaitWorkerForTest() {
+        worker.submit {}.get(10, TimeUnit.SECONDS)
+    }
+
     /** Test seam: queue tests pin that enqueue() must not bump the generation. */
     internal fun generationForTest(): Int = generation.get()
 
@@ -590,9 +717,8 @@ class SherpaTtsEngine(
             worker.execute {
                 if (generation.get() != myGen) return@execute
                 runCatching {
-                    val engine = tts ?: createTts()?.also {
+                    val engine = tts ?: loadEngine()?.also {
                         Log.i(TAG, "engine created: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
-                        tts = it
                     } ?: run {
                         Log.w(TAG, "createTts returned null for voice=${selectedVoice().id}")
                         return@execute
@@ -605,7 +731,7 @@ class SherpaTtsEngine(
                     // above bumps generation before we get here, so undo our own speaking=true
                     // write instead of leaving it stuck (stop() cannot see this write to undo it).
                     _speaking.value = true
-                    if (generation.get() != myGen) { _speaking.value = false; return@execute }
+                    if (generation.get() != myGen) { _speaking.value = false; stampUse(); return@execute }
                     val synthesisText = textForSynthesis(voice.engine, text, marker::mark, language)
                     val speed = TtsTuning.speed(rate())
                     val samples = accumulateSentence(
@@ -639,6 +765,7 @@ class SherpaTtsEngine(
                     }
                     // No drain and no speaking=false here: the queue stays hot for the next sentence.
                 }.onFailure { Log.w(TAG, "tts enqueue failed", it) }
+                stampUse()
             }
             return true
         }
@@ -679,7 +806,7 @@ class SherpaTtsEngine(
     }
 
     private fun generateSentence(
-        engine: OfflineTts,
+        engine: TtsHandle,
         synthesisText: String,
         voice: TtsVoice,
         speed: Float,
@@ -687,16 +814,7 @@ class SherpaTtsEngine(
     ): (onChunk: (FloatArray) -> Int) -> Unit {
         val extra = generationExtra(voice.engine, language)
         return { onChunk ->
-            val callback = TtsSamplesCallback(onChunk)
-            if (extra != null) {
-                engine.generateWithConfigAndCallback(
-                    synthesisText,
-                    GenerationConfig(sid = voice.speakerId, speed = speed, extra = extra),
-                    callback,
-                )
-            } else {
-                engine.generateWithCallback(synthesisText, sid = voice.speakerId, speed = speed, callback)
-            }
+            engine.generate(synthesisText, voice.speakerId, speed, extra, TtsSamplesCallback(onChunk))
         }
     }
 
@@ -721,7 +839,7 @@ class SherpaTtsEngine(
         )
     }
 
-    private fun createTts(): OfflineTts? = runCatching {
+    private fun createTts(): TtsHandle? = runCatching {
         val voice = selectedVoice()
         val dir = modelManager.modelDirPath(voice.modelDirId)
         val modelConfig = if (voice.engine == TtsVoiceEngine.SUPERTONIC) {
@@ -760,7 +878,7 @@ class SherpaTtsEngine(
         loadGuard?.noteLoadBegin(AsrLoadGuard.ARTIFACT_TTS)
         val ttsInstance = OfflineTts(config = OfflineTtsConfig(model = modelConfig))
         loadGuard?.noteLoadSuccess(AsrLoadGuard.ARTIFACT_TTS)
-        ttsInstance
+        RealTtsHandle(ttsInstance)
     }.onFailure { Log.w(TAG, "tts init failed", it) }.getOrNull()
 
     private fun createTrack(sampleRate: Int): AudioTrack {
@@ -909,10 +1027,9 @@ class SherpaTtsEngine(
 
         /** Every input the synthesized samples depend on: the voice model and its speaker, the
          *  synthesis speed, liveliness (noiseScale/noiseScaleW, baked into the engine by
-         *  createTts) and the engine's output rate. Keyed on the ALREADY stress-marked text, not
-         *  the raw one -- [RuStressMarker] returns text unchanged until its dictionary finishes
-         *  loading, so a phrase synthesized in that window must not be replayed for the marked
-         *  pronunciation later. Pure so it is unit-testable without JNI. */
+         *  createTts) and the engine's output rate. Keyed on the RAW text: the stress
+         *  marks follow from it, the voice and the language (the dictionary is loaded together
+         *  with the engine), and a lookup must work while both are unloaded. Pure so it is unit-testable without JNI. */
         @Suppress("LongParameterList") // pure synthesis-input tuple, unit-tested without JNI
         internal fun pcmCacheKey(
             voiceId: String,
@@ -920,9 +1037,9 @@ class SherpaTtsEngine(
             speed: Float,
             liveliness: Int,
             sampleRate: Int,
-            synthesisText: String,
+            text: String,
             language: VoiceLanguage = VoiceLanguage.RU,
-        ): String = "$voiceId|$speakerId|$speed|$liveliness|$sampleRate|${language.code}|$synthesisText"
+        ): String = "$voiceId|$speakerId|$speed|$liveliness|$sampleRate|${language.code}|$text"
 
         /** PIPER archives need espeak-ng-data/ for phonemization; the VITS_MULTI archive ships
          *  no espeak data and errors if pointed at a non-existent dir, so pass "" for it. */

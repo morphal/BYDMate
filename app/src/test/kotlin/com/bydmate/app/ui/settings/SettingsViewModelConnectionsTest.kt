@@ -217,7 +217,6 @@ class SettingsViewModelConnectionsTest {
         val voiceModelDownloads = com.bydmate.app.voice.VoiceModelDownloads(
             tts = ttsModelManager,
             gigaAm = gigaAmModelManager,
-            ruStressMarker = com.bydmate.app.voice.RuStressMarker { null },
             continuousAsr = continuousAsr,
             scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + testDispatcher),
         )

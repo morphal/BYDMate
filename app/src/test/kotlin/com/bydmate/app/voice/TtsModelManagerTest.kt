@@ -3,6 +3,7 @@ package com.bydmate.app.voice
 import io.mockk.every
 import io.mockk.mockk
 import android.content.Context
+import com.bydmate.app.voice.GigaAmModelManager.Integrity
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream
@@ -283,120 +284,6 @@ class TtsModelManagerTest {
     }
 
     @Test
-    fun `ensureStressDict is a no-op for non-supertonic voices`() = runBlocking {
-        val filesDir = tmp.newFolder("filesStressNoop")
-        var calls = 0
-        val client = OkHttpClient.Builder()
-            .addInterceptor { calls++; error("network must not be used") }
-            .build()
-        val ctx = mockk<Context>()
-        every { ctx.filesDir } returns filesDir
-        every { ctx.cacheDir } returns filesDir
-        val m = TtsModelManager(ctx, client)
-
-        assertTrue(m.ensureStressDict(TtsVoiceCatalog.byId("ruslan")))
-        assertEquals(0, calls)
-    }
-
-    @Test
-    fun `ensureStressDict returns true when supertonic dictionary already exists`() = runBlocking {
-        val filesDir = tmp.newFolder("filesStressExisting")
-        val dir = File(filesDir, "tts/supertonic-ru").apply { mkdirs() }
-        File(dir, "stress.tsv").writeText("позвонит\t3")
-        var calls = 0
-        val client = OkHttpClient.Builder()
-            .addInterceptor { calls++; error("network must not be used") }
-            .build()
-        val ctx = mockk<Context>()
-        every { ctx.filesDir } returns filesDir
-        every { ctx.cacheDir } returns filesDir
-        val m = TtsModelManager(ctx, client)
-
-        assertTrue(m.ensureStressDict(TtsVoiceCatalog.byId("mark")))
-        assertEquals(0, calls)
-    }
-
-    @Test
-    fun `ensureStressDict returns false without network when supertonic model dir is absent`() = runBlocking {
-        val filesDir = tmp.newFolder("filesStressAbsent")
-        var calls = 0
-        val client = OkHttpClient.Builder()
-            .addInterceptor { calls++; error("network must not be used") }
-            .build()
-        val ctx = mockk<Context>()
-        every { ctx.filesDir } returns filesDir
-        every { ctx.cacheDir } returns filesDir
-        val m = TtsModelManager(ctx, client)
-
-        assertFalse(m.ensureStressDict(TtsVoiceCatalog.byId("mark")))
-        assertFalse(File(filesDir, "tts/supertonic-ru").exists())
-        assertEquals(0, calls)
-    }
-
-    @Test
-    fun `ensureStressDict downloads and unpacks stress tsv into supertonic dir`() = runBlocking {
-        val filesDir = tmp.newFolder("filesStressDownload")
-        val dir = File(filesDir, "tts/supertonic-ru").apply { mkdirs() }
-        // Body must exceed STRESS_DICT_MIN_BYTES so the plausibility check accepts it
-        // (Cyrillic is 2 bytes/char in UTF-8, so this clears the byte floor comfortably).
-        val body = buildString {
-            append("позвонит\t3\n")
-            var i = 0
-            while (length < TtsModelManager.STRESS_DICT_MIN_BYTES) append("слово").append(i++).append("\t3\n")
-        }
-        val archive = makeArchive(mapOf("stress-ru/stress.tsv" to body))
-        val client = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                assertEquals(TtsModelManager.STRESS_DICT_URL, chain.request().url.toString())
-                okhttp3.Response.Builder()
-                    .request(chain.request())
-                    .protocol(okhttp3.Protocol.HTTP_1_1)
-                    .code(200).message("OK")
-                    .body(archive.readBytes().toResponseBody("application/octet-stream".toMediaType()))
-                    .build()
-            }
-            .build()
-        val ctx = mockk<Context>()
-        every { ctx.filesDir } returns filesDir
-        every { ctx.cacheDir } returns filesDir
-        val m = TtsModelManager(ctx, client)
-
-        assertTrue(m.ensureStressDict(TtsVoiceCatalog.byId("sofia")))
-        val published = File(dir, "stress.tsv")
-        assertTrue(published.length() >= TtsModelManager.STRESS_DICT_MIN_BYTES)
-        assertTrue(published.readText().startsWith("позвонит\t3\n"))
-    }
-
-    @Test
-    fun `ensureStressDict rejects an implausibly small dictionary and stays retryable`() = runBlocking {
-        val filesDir = tmp.newFolder("filesStressTiny")
-        val dir = File(filesDir, "tts/supertonic-ru").apply { mkdirs() }
-        val archive = makeArchive(mapOf("stress-ru/stress.tsv" to "позвонит\t3\n")) // 12 bytes < floor
-        var calls = 0
-        val client = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                calls++
-                okhttp3.Response.Builder()
-                    .request(chain.request())
-                    .protocol(okhttp3.Protocol.HTTP_1_1)
-                    .code(200).message("OK")
-                    .body(archive.readBytes().toResponseBody("application/octet-stream".toMediaType()))
-                    .build()
-            }
-            .build()
-        val ctx = mockk<Context>()
-        every { ctx.filesDir } returns filesDir
-        every { ctx.cacheDir } returns filesDir
-        val m = TtsModelManager(ctx, client)
-
-        assertFalse(m.ensureStressDict(TtsVoiceCatalog.byId("sofia")))
-        // Not published -> the isFile short-circuit won't cache the bad dict, so a later
-        // call with a good asset can still succeed.
-        assertFalse(File(dir, "stress.tsv").exists())
-        assertEquals(1, calls)
-    }
-
-    @Test
     fun `download stops when coroutine is cancelled`() = runBlocking {
         val filesDir = tmp.newFolder("files6")
         // A genuinely valid, extractable archive with a ~1 MiB low-compressibility payload:
@@ -554,5 +441,43 @@ class TtsModelManagerTest {
         assertFalse(m.isOutdated(dmitri))
         assertEquals("new-onnx", m.onnxFile("dmitri")?.readText())
         assertFalse("leftover .old backup dir must be removed", leftoverOld.exists())
+    }
+
+    @Test
+    fun `a downloaded voice is verified against its own hashes`() = runBlocking {
+        val filesDir = tmp.newFolder("sha1")
+        val m = servingManager(filesDir, makeArchive(mapOf(
+            "top/voice.onnx" to "onnx",
+            "top/tokens.txt" to "tokens",
+            "top/espeak-ng-data/voices/!v/Mr serious" to "espeak",
+        )))
+        val dmitri = TtsVoiceCatalog.byId("dmitri")
+        assertEquals(Integrity.CORRUPT, m.verifyIntegrity(dmitri)) // not there at all
+        m.markUnverifiedKept("dmitri")
+        assertTrue(m.download(dmitri) { }.isSuccess)
+        assertFalse(m.unverifiedKeptBefore("dmitri"))
+        assertEquals(Integrity.INTACT, m.verifyIntegrity(dmitri))
+
+        File(filesDir, "tts/dmitri/espeak-ng-data/voices/!v/Mr serious").writeText("broken")
+        assertEquals(Integrity.CORRUPT, m.verifyIntegrity(dmitri))
+    }
+
+    @Test
+    fun `a voice older than the hashes gets them once it has loaded`() = runBlocking {
+        val filesDir = tmp.newFolder("sha2")
+        seedLegacyPiperDir(filesDir, "dmitri")
+        val m = manager(filesDir)
+        val dmitri = TtsVoiceCatalog.byId("dmitri")
+        assertEquals(Integrity.UNVERIFIED, m.verifyIntegrity(dmitri))
+        m.markUnverifiedKept("dmitri")
+        assertTrue(m.unverifiedKeptBefore("dmitri"))
+
+        m.recordIntegrityIfMissing(dmitri)
+
+        assertFalse(m.unverifiedKeptBefore("dmitri"))
+        assertEquals(Integrity.INTACT, m.verifyIntegrity(dmitri))
+        File(filesDir, "tts/dmitri/model.onnx").writeText("broken")
+        m.recordIntegrityIfMissing(dmitri) // never replaces a known-good reference
+        assertEquals(Integrity.CORRUPT, m.verifyIntegrity(dmitri))
     }
 }
