@@ -90,9 +90,6 @@ class Wave5CSpeechAndBargeInTest {
             mockk<Context>(relaxed = true), ttsEngine, journal,
             continuousAsr,
             agentIdentity = { AgentIdentity("Джез", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = mockk(relaxed = true),
         )
     }

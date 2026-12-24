@@ -83,9 +83,6 @@ class VoiceControllerEchoFilterTest {
             mockk<Context>(relaxed = true), ttsEngine, journal,
             continuousAsr,
             agentIdentity = agentIdentity,
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = mockk(relaxed = true),
             echoFilter = echoFilter
         )

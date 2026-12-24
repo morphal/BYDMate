@@ -80,6 +80,12 @@ class LanguageRoutedAsr(
 
     override fun warmUp() = current().warmUp()
 
+    /** Asks every engine built so far; none is created and the active one stays. */
+    override fun releaseIfIdle(idleMs: Long) {
+        val built = synchronized(lock) { engines.values.toList() }
+        built.forEach { it.releaseIfIdle(idleMs) }
+    }
+
     override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = flow {
         val (boundSpec, engine) = acquireCurrent(retainSession = true)
         try {

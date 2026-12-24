@@ -1,7 +1,6 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -31,8 +30,6 @@ class TtsModelManager(
     private fun stagingDir(modelDirId: String) = File(context.filesDir, "tts/.staging-$modelDirId")
 
     private fun backupDir(modelDirId: String) = File(context.filesDir, "tts/$modelDirId.old")
-
-    private fun stressStagingDir(modelDirId: String) = File(context.filesDir, "tts/.staging-$modelDirId-stress")
 
     fun modelDirPath(modelDirId: String): String = baseDir(modelDirId).absolutePath
 
@@ -148,68 +145,6 @@ class TtsModelManager(
         backup.deleteRecursively()
     }
 
-    /** Supertonic archives (k2-fsa upstream) ship no stress dictionary; fetches our
-     *  stress.tsv release asset into the voice dir so UPPERCASE stress marking works.
-     *  Fail-soft: any error just leaves marking disabled. Returns true when the dict
-     *  is present (already or downloaded just now). */
-    suspend fun ensureStressDict(voice: TtsVoice): Boolean =
-        withContext(Dispatchers.IO) {
-            if (voice.engine != TtsVoiceEngine.SUPERTONIC) return@withContext true
-            val targetDir = baseDir(voice.modelDirId)
-            val targetFile = File(targetDir, STRESS_DICT_FILE)
-            if (targetFile.isFile) return@withContext true
-            if (!targetDir.isDirectory) return@withContext false
-
-            val tmp = File(context.cacheDir, "tts-${voice.modelDirId}-stress-${System.nanoTime()}.tar.bz2")
-            runCatching {
-                try {
-                    http.newCall(Request.Builder().url(STRESS_DICT_URL).build()).execute().use { resp ->
-                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                        val body = resp.body ?: error("empty response body")
-                        body.byteStream().use { input ->
-                            tmp.outputStream().use { out ->
-                                val buf = ByteArray(64 * 1024)
-                                while (true) {
-                                    ensureActive()
-                                    val n = input.read(buf); if (n < 0) break
-                                    out.write(buf, 0, n)
-                                }
-                            }
-                        }
-                    }
-                    diskMutex.withLock {
-                        ensureActive()
-                        if (!targetDir.isDirectory) return@withLock false
-                        if (targetFile.isFile) return@withLock true
-                        val staging = stressStagingDir(voice.modelDirId)
-                        staging.deleteRecursively()
-                        staging.mkdirs()
-                        try {
-                            untarFlatten(tmp, staging)
-                            val staged = File(staging, STRESS_DICT_FILE)
-                            // A truncated download or a wrong/tiny release asset can still unpack a
-                            // short but valid stress.tsv; publishing it would poison the cache
-                            // permanently (the isFile short-circuit above trusts it forever),
-                            // silently disabling stress for almost every word. Require a plausible
-                            // size so a bad asset stays retryable instead of cached.
-                            check(staged.isFile && staged.length() >= STRESS_DICT_MIN_BYTES) {
-                                "stress dictionary implausibly small (${staged.length()} bytes)"
-                            }
-                            check(staged.renameTo(targetFile)) { "failed to publish stress dictionary" }
-                            true
-                        } finally {
-                            staging.deleteRecursively()
-                        }
-                    }
-                } finally {
-                    tmp.delete()
-                }
-            }.onFailure {
-                if (it is CancellationException) throw it
-                Log.w(TAG, "failed to ensure stress dictionary for ${voice.modelDirId}", it)
-            }.getOrDefault(false)
-        }
-
     /** Archive has a single top-level folder; flatten it into [target].
      *  Tar Slip guard: [tarEntryFile], shared with GigaAmModelManager. */
     internal fun untarFlatten(archive: File, target: File) {
@@ -232,17 +167,10 @@ class TtsModelManager(
     }
 
     companion object {
-        private const val TAG = "TtsModelManager"
         const val DEFAULT_VOICE_ID = "dmitri"
-        internal const val STRESS_DICT_URL = "https://github.com/AndyShaman/BYDMate/releases/download/tts-voices-v1/stress-ru.tar.bz2"
         internal const val STRESS_DICT_FILE = "stress.tsv"
         /** Holds [TtsVoice.archiveRevision] of the unpacked archive (see isOutdated). */
         private const val REVISION_FILE = "archive-revision"
-        /** Sanity floor for a freshly downloaded dictionary: the real ru asset is ~11.9 MB /
-         *  529k lines (tts-voices-v1), so anything far smaller is a truncated or wrong asset
-         *  and must not be renamed into place (see ensureStressDict). */
-        internal const val STRESS_DICT_MIN_BYTES = 1_000_000L
-
         /** Fixed file set for a Supertonic archive: 4-model flow-matching pipeline,
          *  char-based (no tokens.txt). All 7 files must be present for the model to load. */
         internal val SUPERTONIC_FILES = listOf(

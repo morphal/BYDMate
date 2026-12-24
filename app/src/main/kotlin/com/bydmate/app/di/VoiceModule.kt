@@ -116,9 +116,7 @@ object VoiceModule {
     @Provides @Singleton
     fun provideRuStressMarker(mm: TtsModelManager): RuStressMarker =
         RuStressMarker {
-            listOf("vits-ru-multi", "supertonic-ru")
-                .map { File(mm.modelDirPath(it), TtsModelManager.STRESS_DICT_FILE) }
-                .firstOrNull { it.isFile }
+            File(mm.modelDirPath("vits-ru-multi"), TtsModelManager.STRESS_DICT_FILE).takeIf { it.isFile }
         }
 
     @Provides @Singleton
@@ -147,6 +145,7 @@ object VoiceModule {
             liveliness = { prefs().getInt("tts_liveliness", 33) },
             marker = marker,
             loadGuard = ttsGuard,
+            keepLoaded = LegacyHeadUnit.isAndroid10,
             voiceLanguage = { VoiceLanguage.fromCode(prefs().getString(VoiceLanguage.PREF_KEY, null)) },
         )
         // Tells the driver why the online voice went quiet, once per voice and reason.

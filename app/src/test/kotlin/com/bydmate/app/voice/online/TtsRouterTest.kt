@@ -443,6 +443,27 @@ class TtsRouterTest {
     }
 
     @Test
+    fun `push-to-talk warm-up with an online voice never precaches or loads the offline engine`() {
+        val backend = CountingBackend()
+        val delegate = FakeTtsEngine()
+        TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" },
+            precachePhrases = { listOf("Готово.") }, scope = virtualScope).prewarmNetwork()
+        scheduler.advanceUntilIdle()
+
+        assertEquals(1, backend.prewarmCalls)
+        assertEquals(0, backend.synthesized.size)
+        assertEquals(0, delegate.warmUpCalls)
+    }
+
+    @Test
+    fun `push-to-talk warm-up with the offline voice warms the local engine`() {
+        val delegate = FakeTtsEngine()
+        TtsRouter(delegate = delegate, scope = virtualScope).prewarmNetwork()
+
+        assertEquals(1, delegate.warmUpCalls)
+    }
+
+    @Test
     fun `prewarmNetwork reaches the online backend only`() {
         val backend = CountingBackend()
         TtsRouter(delegate = FakeTtsEngine(), backends = listOf(backend), selectedSource = { "minimax" })

@@ -865,6 +865,9 @@ class TrackingService : Service(), LocationListener {
             }
         }
 
+        // Idle voice models give their memory back; the next push-to-talk reloads them.
+        serviceScope.launch { com.bydmate.app.voice.runVoiceIdleUnload(continuousAsr, ttsEngine) }
+
         // Keep steering-wheel star control bound across boot and every wake. The bind can lose the
         // boot-time race, so we verify-and-retry here (in its own coroutine, independent of the
         // helper bootstrap above) and re-run on every SCREEN_ON / USER_PRESENT.

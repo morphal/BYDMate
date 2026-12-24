@@ -29,6 +29,29 @@ private val NAME = Regex("[a-z0-9_]+")
 
 private class TemplateLine(val options: List<List<Node>>, val def: DictTemplate)
 
+/** One phrase before packing: its key's UTF-8 bytes and what it accepts. */
+private class Entry(val key: ByteArray, val phrase: DictPhrase)
+
+private fun compare(a: ByteArray, b: ByteArray): Int =
+    VoiceDictionary.compareUnsigned(a, 0, a.size, b, 0, b.size)
+
+/** Hands out one instance per distinct phrase: most keys differ only in their words, so their
+ *  numbers, slot values and template are the same. */
+private class PhraseInterner {
+    private val nums = HashMap<List<Pair<IntRange, String?>>, List<Num>>()
+    private val values = HashMap<Map<String, String>, Map<String, String>>()
+    private val phrases = HashMap<Triple<DictTemplate, List<Num>, Map<String, String>>, DictPhrase>()
+
+    fun phrase(n: List<Num>, v: Map<String, String>, template: DictTemplate): DictPhrase {
+        // Num has no equals: compare by what it holds, then by the shared instance.
+        val sharedNums = nums.getOrPut(n.map { it.range to it.slot }) { n }
+        val sharedValues = values.getOrPut(v) { v }
+        return phrases.getOrPut(Triple(template, sharedNums, sharedValues)) {
+            DictPhrase(sharedNums, sharedValues, template)
+        }
+    }
+}
+
 /** Reads the dictionary text (format in the resource header) and expands it into phrases. */
 internal class VoiceDictionaryLoader(
     text: String,
@@ -49,21 +72,62 @@ internal class VoiceDictionaryLoader(
     }
 
     fun build(): VoiceDictionary {
-        val byKey = HashMap<String, MutableList<DictPhrase>>()
-        for (t in templates) {
-            val where = "line ${t.def.line}"
-            for (part in t.options.flatMap { expand(it) }) {
-                require(part.words.isNotEmpty()) { "$where: a phrase with no words" }
-                val phrase = DictPhrase(part.nums, part.values, t.def)
-                // Every {slot} of the command must be filled by every phrase of the template.
-                val sample = runCatching { phrase.resolve(part.nums.map { it.range.first }) }
-                require(sample.isSuccess) { "$where: ${sample.exceptionOrNull()?.message}" }
-                byKey.getOrPut(part.words.joinToString(" ")) { ArrayList() }.add(phrase)
-            }
+        val interner = PhraseInterner()
+        val found = ArrayList<Entry>()
+        forEachPhrase { key, nums, values, def ->
+            val phrase = interner.phrase(nums, values, def)
+            // Every {slot} of the command must be filled by every phrase of the template.
+            val sample = runCatching { phrase.resolve(nums.map { it.range.first }) }
+            require(sample.isSuccess) { "line ${def.line}: ${sample.exceptionOrNull()?.message}" }
+            found.add(Entry(key.toByteArray(Charsets.UTF_8), phrase))
         }
         val unused = rules.keys.filterNot { "rule:$it" in expanded } + slots.keys.filterNot { "slot:$it" in expanded }
         require(unused.isEmpty()) { "defined but never used: $unused" }
-        return VoiceDictionary(byKey, templates.size)
+        // The expansions are the bulk of the build's memory and are not needed any more.
+        expanded.clear()
+        return pack(found, templates.size)
+    }
+
+    /** Every phrase the file accepts, in template order. Internal so tests can build a plain
+     *  reference index from the same expansion. */
+    internal fun forEachPhrase(sink: (key: String, List<Num>, Map<String, String>, DictTemplate) -> Unit) {
+        for (t in templates) {
+            // One top-level alternative at a time, so its parts are dropped before the next.
+            for (option in t.options) for (part in expand(option)) {
+                require(part.words.isNotEmpty()) { "line ${t.def.line}: a phrase with no words" }
+                sink(part.words.joinToString(" "), part.nums, part.values, t.def)
+            }
+        }
+    }
+
+    /** [found] sorted by key (stable: the phrases of one key keep template order) and packed. */
+    private fun pack(found: ArrayList<Entry>, templateCount: Int): VoiceDictionary {
+        found.sortWith { a, b -> compare(a.key, b.key) }
+        var keyCount = 0
+        var size = 0
+        found.forEachIndexed { i, e ->
+            if (i == 0 || compare(found[i - 1].key, e.key) != 0) {
+                keyCount++
+                size += e.key.size
+            }
+        }
+        val keys = ByteArray(size)
+        val keyStarts = IntArray(keyCount + 1)
+        val entryStarts = IntArray(keyCount + 1)
+        var key = 0
+        var at = 0
+        found.forEachIndexed { i, e ->
+            if (i == 0 || compare(found[i - 1].key, e.key) != 0) {
+                keyStarts[key] = at
+                entryStarts[key] = i
+                e.key.copyInto(keys, at)
+                at += e.key.size
+                key++
+            }
+        }
+        keyStarts[keyCount] = at
+        entryStarts[keyCount] = found.size
+        return VoiceDictionary(keys, keyStarts, Array(found.size) { found[it].phrase }, entryStarts, templateCount)
     }
 
     private fun readLine(body: String, where: String, line: Int) {

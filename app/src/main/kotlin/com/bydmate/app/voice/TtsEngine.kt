@@ -31,9 +31,14 @@ interface TtsEngine {
      *  the model load; no-op when not ready or already created. */
     fun warmUp() {}
 
-    /** Opens the network connection to an online voice ahead of the reply (push-to-talk);
-     *  no-op for engines that synthesize locally. */
+    /** Push-to-talk heads-up ahead of the reply: opens the network connection to an online voice,
+     *  or, with the offline voice selected, warms the local engine (it may have been unloaded as
+     *  idle). No-op for engines with neither. */
     fun prewarmNetwork() {}
+
+    /** Frees the local synthesis engine when nothing used it for [idleMs]; the next use loads it
+     *  again. Never blocks the caller. */
+    fun releaseIfIdle(idleMs: Long) {}
 
     /** True from the moment an utterance actually starts playing until its audio has fully
      *  drained from the output device (or stop() cuts it short). The continuous voice

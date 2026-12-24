@@ -153,9 +153,6 @@ class VoiceControllerSafetyTest {
         return VoiceController(audioCapture, dispatcher, earcon, gate,
             automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
             ttsEngine, journal, continuousAsr, agentIdentity = agentIdentity,
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(blockReasonContext()))
     }
 
@@ -190,9 +187,6 @@ class VoiceControllerSafetyTest {
             automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
             quietTtsEngine(), journal, continuousAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(blockReasonContext()))
     }
 
@@ -497,9 +491,6 @@ class VoiceControllerSafetyTest {
             automationEngine, automationResolver, agentOrchestrator, context,
             ttsEngine, VoiceJournal(), FakeContinuousAsr(ready = false),
             agentIdentity = { AgentIdentity("", AgentPersona.ENGINEER) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(context))
 
         controller.onPttPressed()
@@ -597,9 +588,6 @@ class VoiceControllerSafetyTest {
             automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
             quietTtsEngine(), journal, fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(blockReasonContext()))
         val presented = AtomicReference<String?>(null)
         controller.showAnswerHook = { text -> presented.set(text) }
@@ -660,9 +648,6 @@ class VoiceControllerSafetyTest {
             automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
             quietTtsEngine(), journal, fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(blockReasonContext()))
 
         controller.onPttPressed()
@@ -731,9 +716,6 @@ class VoiceControllerSafetyTest {
             automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
             quietTtsEngine(), journal, fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(blockReasonContext()))
 
         controller.onPttPressed()
@@ -786,9 +768,6 @@ class VoiceControllerSafetyTest {
             automationEngine, automationResolver, agentOrchestrator, context,
             quietTtsEngine(), VoiceJournal(), FakeContinuousAsr(ready = false),
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(context))
         val feedbackCount = AtomicInteger(0)
         val presented = AtomicReference<String?>(null)

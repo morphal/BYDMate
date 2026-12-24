@@ -5,7 +5,6 @@ import com.bydmate.app.ui.settings.SettingsUiState
 import com.bydmate.app.voice.AsrModelSpec
 import com.bydmate.app.voice.ContinuousAsr
 import com.bydmate.app.voice.GigaAmModelManager
-import com.bydmate.app.voice.RuStressMarker
 import com.bydmate.app.voice.TtsModelManager
 import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceJournal
@@ -101,7 +100,6 @@ class AssistantSetupViewModelTest {
     ): VoiceModelDownloads = VoiceModelDownloads(
         tts = tts,
         gigaAm = gigaAm,
-        ruStressMarker = RuStressMarker { null },
         continuousAsr = mockk<ContinuousAsr>(relaxed = true),
         scope = CoroutineScope(SupervisorJob() + testDispatcher),
         asrManager = asrManager,

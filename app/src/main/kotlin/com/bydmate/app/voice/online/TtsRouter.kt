@@ -170,10 +170,13 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         )
     }
 
+    /** Not [warmUp]: with an online voice that one synthesizes phrases over the network. */
     override fun prewarmNetwork() {
-        val backend = onlineBackend() ?: return
-        scope.launch { runCatching { backend.prewarm() } }
+        val backend = onlineBackend()
+        if (backend == null) delegate.warmUp() else scope.launch { runCatching { backend.prewarm() } }
     }
+
+    override fun releaseIfIdle(idleMs: Long) = delegate.releaseIfIdle(idleMs)
 
     override fun audible(): Boolean = delegate.audible()
 

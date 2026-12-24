@@ -23,6 +23,10 @@ interface ContinuousAsr {
     /** Pre-build the recognizer ahead of the first PTT so its cold model load doesn't
      *  delay transcribe(). Default no-op so fakes/tests don't need to implement it. */
     fun warmUp() {}
-    /** Release cached native handles (e.g. when switching recognition languages). Default no-op. */
+    /** Release cached native handles (e.g. when switching recognition languages). A handle a
+     *  session is using is closed when that session ends. Default no-op. */
     fun release() {}
+    /** Frees the recognizer when nothing used it for [idleMs]; the next session loads it again
+     *  while it is already listening. Default no-op. */
+    fun releaseIfIdle(idleMs: Long) {}
 }

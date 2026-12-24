@@ -9,7 +9,6 @@ import com.bydmate.app.ui.settings.SpaceShortfall
 import com.bydmate.app.voice.AsrModels
 import com.bydmate.app.voice.ContinuousAsr
 import com.bydmate.app.voice.GigaAmModelManager
-import com.bydmate.app.voice.RuStressMarker
 import com.bydmate.app.voice.TtsModelManager
 import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
@@ -39,7 +38,6 @@ class PostRestoreViewModel @Inject constructor(
     private val check: PostRestoreCheck,
     private val asrModels: AsrModels,
     private val ttsModelManager: TtsModelManager,
-    private val ruStressMarker: RuStressMarker,
     private val continuousAsr: ContinuousAsr,
 ) : ViewModel() {
 
@@ -95,7 +93,6 @@ class PostRestoreViewModel @Inject constructor(
         viewModelScope.launch {
             val voice = TtsVoiceCatalog.byId(voiceId)
             val result = ttsModelManager.download(voice) { pct -> _tts.value = PostRestoreDownload(percent = pct) }
-            if (result.isSuccess && ttsModelManager.ensureStressDict(voice)) ruStressMarker.preload()
             _tts.value = PostRestoreDownload(failed = result.isFailure)
             check.recheck()
         }

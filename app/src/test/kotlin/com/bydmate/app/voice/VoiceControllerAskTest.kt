@@ -87,9 +87,6 @@ class VoiceControllerAskTest {
             audioCapture, dispatcher, mockk(relaxed = true), gate,
             mockk<AutomationEngine>(relaxed = true), resolver, agent, ctx, tts, journal, asr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            ttsModelManager = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(ctx),
         )
         return Rig(controller, asr, agent, dispatcher, tts, journal).also { r ->

@@ -29,7 +29,6 @@ import com.bydmate.app.diagnostics.LogTelegramSender
 import com.bydmate.app.service.UpdateChecker
 import com.bydmate.app.split.SplitPair
 import com.bydmate.app.util.AppStrings
-import com.bydmate.app.voice.RuStressMarker
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.VoiceModelDownloads
 import io.mockk.every
@@ -166,7 +165,6 @@ class SettingsViewModelPresetTest {
         val voiceModelDownloads = VoiceModelDownloads(
             tts = mockk(relaxed = true),
             gigaAm = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
             continuousAsr = mockk(relaxed = true),
             scope = CoroutineScope(SupervisorJob() + testDispatcher),
         )
